@@ -1866,7 +1866,7 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
     const bool bt_on = bt_env ? atoi(bt_env) != 0 : false;
     const bool big = bt_on && dst->ne[1] >= 64 && src0->ne[0] % 32 == 0 &&
                      (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
-                      src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_F16);
+                      src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_F16);
     const uint32_t tile_m = big ? 128u : ggml_d3d11_tile_m(src0->type);
     const uint32_t tile_n = big ? 64u : 32u;
     if (big) {

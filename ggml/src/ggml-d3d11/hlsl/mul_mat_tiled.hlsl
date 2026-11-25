@@ -22,7 +22,7 @@
 
 #if defined(BIG_TILE)
 // exp1253 (port of the D3D12 fp32 big tile: exp504 / exp526 / exp832 / exp1177): 128 x 64 tile of dst per workgroup, 8 x 4 values per
-// thread, Q4_0 / Q8_0 / Q4_K / Q6_K / F16 weights, k a multiple of 32, no MMID. The D3D12 integer-dot variant needs SM 6.4 and is not
+// thread, Q4_0 / Q8_0 / Q4_K / Q5_K (exp1257) / Q6_K / F16 weights, k a multiple of 32, no MMID. The D3D12 integer-dot variant needs SM 6.4 and is not
 // ported. Host switch GGML_D3D11_BIGTILE.
 #ifndef BT_AMODE
 #define BT_AMODE 0
@@ -232,6 +232,43 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
                 LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q);
                 [unroll] for (uint b = 0; b < 4; b++) {
                     vals[j * 4 + b] = dl * (float) ((byte_of(q, b) >> shift) & 0xFu) - ml;
+                }
+            }
+#elif defined(SRC0_Q5_K)
+            // exp1257: Q5_K super-block of 176 bytes: f16 d, f16 dmin, 12 scale bytes (as Q4_K), 32 qh bytes, 128 qs bytes.
+            // Sub-block s: low 4 bits from qs[32 * (s / 2) + l] (low nibble for even s, high for odd), bit 4 = bit s of qh[l]
+            const uint blk  = kt / 256;
+            const uint s    = (kt % 256) / 32;
+            const uint base = (a_batch + a_r * stride_01 + blk) * 176;
+            uint w;
+            LOAD_U32_UNALIGNED(src0, base, w);
+            const float d    = f16tof32(w & 0xFFFFu);
+            const float dmin = f16tof32(w >> 16);
+            uint sc0, sc1, sc2;
+            LOAD_U32_UNALIGNED(src0, base + 4, sc0);
+            LOAD_U32_UNALIGNED(src0, base + 8, sc1);
+            LOAD_U32_UNALIGNED(src0, base + 12, sc2);
+            uint sc, mn;
+            if (s < 4) {
+                sc = byte_of(sc0, s) & 63u;
+                mn = byte_of(sc1, s) & 63u;
+            } else {
+                sc = (byte_of(sc2, s - 4) & 0xFu) | ((byte_of(sc0, s - 4) >> 6) << 4);
+                mn = (byte_of(sc2, s - 4) >> 4) | ((byte_of(sc1, s - 4) >> 6) << 4);
+            }
+            const float dl    = d * (float) sc;
+            const float ml    = dmin * (float) mn;
+            const uint  shift = (s & 1u) * 4u;
+            const uint  e0    = a_part * A_ELEMS;
+            const uint  qbase = base + 48 + 32 * (s / 2) + e0;
+            const uint  hbase = base + 16 + e0;
+            [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                uint q, qh;
+                LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q);
+                LOAD_U32_UNALIGNED(src0, hbase + 4 * j, qh);
+                [unroll] for (uint b = 0; b < 4; b++) {
+                    const uint v = ((byte_of(q, b) >> shift) & 0xFu) | (((byte_of(qh, b) >> s) & 1u) << 4);
+                    vals[j * 4 + b] = dl * (float) v - ml;
                 }
             }
 #elif defined(SRC0_Q6_K)
