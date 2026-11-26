@@ -555,33 +555,143 @@ static const std::wstring & ggml_d3d11_shader_cache_dir() {
     return dir;
 }
 
-// the file name is a hash of the source, the defines and the FXC flags, so a change recompiles only
-// the shaders it touches. Do not add a global salt: a full recompile is slow on weak CPUs.
-static std::wstring ggml_d3d11_shader_cache_file(const char * source, const std::vector<std::string> & args, UINT flags) {
-    const std::wstring & dir = ggml_d3d11_shader_cache_dir();
-    if (dir.empty()) {
-        return L"";
+static uint64_t ggml_d3d11_fnv(uint64_t h, const void * data, size_t size) {
+    const unsigned char * b = (const unsigned char *) data;
+    for (size_t i = 0; i < size; i++) {
+        h = (h ^ b[i]) * 0x100000001b3ULL;
     }
-    uint64_t h = 0xcbf29ce484222325ULL;
-    auto hash_bytes = [&h](const void * data, size_t size) {
-        const unsigned char * b = (const unsigned char *) data;
-        for (size_t i = 0; i < size; i++) {
-            h = (h ^ b[i]) * 0x100000001b3ULL;
-        }
-    };
-    hash_bytes("fxc-4", 5);
-    if (flags != D3DCOMPILE_OPTIMIZATION_LEVEL3) {   // default flags are not hashed: keeps older cache files valid
-        hash_bytes(&flags, sizeof(flags));
-    }
-    hash_bytes(source, strlen(source));
-    for (const auto & a : args) {
-        hash_bytes(a.c_str(), a.size() + 1);
-    }
+    return h;
+}
+
+static std::wstring ggml_d3d11_hash_file(const std::wstring & dir, uint64_t h) {
     std::wstring name = L"\\0000000000000000.dxbc";
     for (int i = 16; i > 0; i--, h >>= 4) {
         name[i] = L"0123456789abcdef"[h & 0xf];
     }
     return dir + name;
+}
+
+// "NAME=VALUE" args -> FXC macros; the strings stay owned by names/values
+static std::vector<D3D_SHADER_MACRO> ggml_d3d11_macros(const std::vector<std::string> & args, std::vector<std::string> & names,
+                                                       std::vector<std::string> & values) {
+    names.clear();
+    values.clear();
+    for (const auto & a : args) {
+        const size_t eq = a.find('=');
+        names.push_back(a.substr(0, eq));
+        values.push_back(eq == std::string::npos ? "1" : a.substr(eq + 1));
+    }
+    std::vector<D3D_SHADER_MACRO> macros;
+    for (size_t i = 0; i < args.size(); i++) {
+        macros.push_back({ names[i].c_str(), values[i].c_str() });
+    }
+    macros.push_back({ nullptr, nullptr });
+    return macros;
+}
+
+// The file name is a hash of the PREPROCESSED source and the FXC flags. D3DPreprocess runs with the same defines as
+// the compile; "#line" lines, blank lines and leading/trailing blanks are dropped. An edit to a comment, to the
+// #if block of other variants or to the line numbers then recompiles only the variants whose code really changed
+// (before: any edit of a .hlsl file recompiled all of its variants). A file under the older raw-source name (fxc-4)
+// was compiled from this exact source, so it is copied to the new name on first use: older caches stay valid.
+// D3DPreprocess costs a few ms per variant (~11 s for the ~2500 listed ones on the R9700), so each old -> new pair is
+// kept in keys-fxc5.txt in the cache folder ("<old> <new>" per line, one short append each): later runs preprocess
+// only variants they have not seen. The old hash covers source, defines and flags, so a stored pair never goes stale.
+// Do not add a global salt: a full recompile is slow on weak CPUs.
+static std::wstring ggml_d3d11_shader_cache_file(const char * source, const std::vector<std::string> & args, UINT flags) {
+    const std::wstring & dir = ggml_d3d11_shader_cache_dir();
+    if (dir.empty()) {
+        return L"";
+    }
+    uint64_t h = ggml_d3d11_fnv(0xcbf29ce484222325ULL, "fxc-4", 5);
+    if (flags != D3DCOMPILE_OPTIMIZATION_LEVEL3) {   // default flags are not hashed: keeps older cache files valid
+        h = ggml_d3d11_fnv(h, &flags, sizeof(flags));
+    }
+    h = ggml_d3d11_fnv(h, source, strlen(source));
+    for (const auto & a : args) {
+        h = ggml_d3d11_fnv(h, a.c_str(), a.size() + 1);
+    }
+    // h covers source, defines and flags: it keys the in-memory result, so each variant is preprocessed once
+    static std::mutex                        memo_mutex;
+    static std::map<uint64_t, std::wstring>  memo;
+    static std::map<uint64_t, uint64_t>      stored;   // keys-fxc5.txt
+    static bool                              stored_read = false;
+    const std::wstring keys_file = dir + L"\\keys-fxc5.txt";
+    const std::wstring old_file  = ggml_d3d11_hash_file(dir, h);
+    {
+        std::lock_guard<std::mutex> lock(memo_mutex);
+        auto it = memo.find(h);
+        if (it != memo.end()) {
+            return it->second;
+        }
+        if (!stored_read) {
+            stored_read = true;
+            if (FILE * f = _wfopen(keys_file.c_str(), L"rb")) {
+                char line[64];
+                while (fgets(line, sizeof(line), f)) {
+                    // only complete "<16 hex> <16 hex>\n" lines: a line another process is appending is skipped
+                    if (strlen(line) != 34 || line[16] != ' ' || line[33] != '\n' ||
+                        strspn(line, "0123456789abcdef") != 16 || strspn(line + 17, "0123456789abcdef") != 16) {
+                        continue;
+                    }
+                    stored[strtoull(line, nullptr, 16)] = strtoull(line + 17, nullptr, 16);
+                }
+                fclose(f);
+            }
+        }
+        auto st = stored.find(h);
+        if (st != stored.end()) {
+            const std::wstring file = ggml_d3d11_hash_file(dir, st->second);
+            if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesW(old_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                CopyFileW(old_file.c_str(), file.c_str(), TRUE);
+            }
+            memo[h] = file;
+            return file;
+        }
+    }
+    std::wstring       file     = old_file;   // D3DPreprocess failed: keep the raw-source name
+    std::vector<std::string> names, values;
+    const std::vector<D3D_SHADER_MACRO> macros = ggml_d3d11_macros(args, names, values);
+    com_ptr<ID3DBlob> pp, errors;
+    if (SUCCEEDED(D3DPreprocess(source, strlen(source), "pp", macros.data(), nullptr, pp.put(), errors.put())) && pp) {
+        uint64_t k = ggml_d3d11_fnv(0xcbf29ce484222325ULL, "fxc-5", 5);
+        if (flags != D3DCOMPILE_OPTIMIZATION_LEVEL3) {
+            k = ggml_d3d11_fnv(k, &flags, sizeof(flags));
+        }
+        const char * p   = (const char *) pp->GetBufferPointer();
+        const char * end = p + pp->GetBufferSize();
+        while (p < end) {
+            const char * e = (const char *) memchr(p, '\n', end - p);
+            const char * next = e ? e + 1 : end;
+            if (!e) {
+                e = end;
+            }
+            while (p < e && (*p == ' ' || *p == '\t')) {
+                p++;
+            }
+            while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\0')) {
+                e--;
+            }
+            if (e > p && !(e - p >= 5 && memcmp(p, "#line", 5) == 0)) {
+                k = ggml_d3d11_fnv(k, p, e - p);
+                k = ggml_d3d11_fnv(k, "\n", 1);
+            }
+            p = next;
+        }
+        file = ggml_d3d11_hash_file(dir, k);
+        if (FILE * f = _wfopen(keys_file.c_str(), L"ab")) {   // one short append: parallel processes do not mix lines
+            fprintf(f, "%016llx %016llx\n", (unsigned long long) h, (unsigned long long) k);
+            fclose(f);
+        }
+        if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(old_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            CopyFileW(old_file.c_str(), file.c_str(), TRUE);
+        }
+    }
+    std::lock_guard<std::mutex> lock(memo_mutex);
+    memo[h] = file;
+    return file;
 }
 
 static std::vector<uint8_t> ggml_d3d11_read_file(const std::wstring & file) {
@@ -739,16 +849,7 @@ static std::vector<uint8_t> ggml_d3d11_get_dxbc(const std::string &             
         return dxbc;
     }
     std::vector<std::string> names, values;
-    for (const auto & a : args) {
-        const size_t eq = a.find('=');
-        names.push_back(a.substr(0, eq));
-        values.push_back(eq == std::string::npos ? "1" : a.substr(eq + 1));
-    }
-    std::vector<D3D_SHADER_MACRO> macros;
-    for (size_t i = 0; i < args.size(); i++) {
-        macros.push_back({ names[i].c_str(), values[i].c_str() });
-    }
-    macros.push_back({ nullptr, nullptr });
+    const std::vector<D3D_SHADER_MACRO> macros = ggml_d3d11_macros(args, names, values);
 
     com_ptr<ID3DBlob> code, errors;
     g_compile_gate.acquire(1);
