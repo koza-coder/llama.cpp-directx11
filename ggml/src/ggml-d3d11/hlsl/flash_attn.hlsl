@@ -17,6 +17,14 @@
 #define sinks  UAV_SLOT(4)
 #define dst    UAV_SLOT(5)
 #define tmp    UAV_SLOT(6)
+// ggml_flash_attn_ext_rows (KV_ROWS): mask column j of q slice i3 reads K/V row kv_rows[i3][j] (I32); negative = padding
+// (masked), row 0 is read. Without KV_ROWS, KV_ROW(i3, j) is j and the preprocessed source is the one before this change.
+#if defined(KV_ROWS)
+#define kv_rows UAV_SLOT(7)
+#define KV_ROW(i3, j) ((uint) max(asint(kv_rows.Load((offset_rows + (i3) * stride_r1 + (j)) * 4)), 0))
+#else
+#define KV_ROW(i3, j) j
+#endif
 
 cbuffer Params : register(b0) {
     uint offset_q;
@@ -55,6 +63,10 @@ cbuffer Params : register(b0) {
     float n_head_log2;
     float m0;
     float m1;
+#if defined(KV_ROWS)
+    uint offset_rows;   // kv_rows element offset and slice stride
+    uint stride_r1;
+#endif
 
     uint blk_size;
     uint n_blocks;
@@ -344,9 +356,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         mv = slope * f16tof32(mbits);
 #endif
 #if defined(K_BLOCK)
-        const uint kj = (k_base + j * stride_k1) * 32u;
+        const uint kj = (k_base + KV_ROW(i3, j) * stride_k1) * 32u;
 #else
-        const uint kj = k_base + j * stride_k1;
+        const uint kj = k_base + KV_ROW(i3, j) * stride_k1;
 #endif
         float s = 0.0f;
         for (uint a = 0; a < DK / 4; a++) {
@@ -364,9 +376,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         s += mv;
 
 #if defined(V_BLOCK)
-        const uint vj = (v_base + j * stride_v1) * 32u;
+        const uint vj = (v_base + KV_ROW(i3, j) * stride_v1) * 32u;
 #else
-        const uint vj = v_base + j * stride_v1;
+        const uint vj = v_base + KV_ROW(i3, j) * stride_v1;
 #endif
         if (s > M) {
             // new maximum: rescale what was accumulated, this entry gets weight 1
@@ -465,9 +477,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
     if (visible) {
 #if defined(K_BLOCK)
-        const uint kj = (k_base + j * stride_k1) * 32u;
+        const uint kj = (k_base + KV_ROW(i3, j) * stride_k1) * 32u;
 #else
-        const uint kj = k_base + j * stride_k1;
+        const uint kj = k_base + KV_ROW(i3, j) * stride_k1;
 #endif
         float d[GQ];
         [unroll] for (uint g1 = 0; g1 < GQ; g1++) {
@@ -546,9 +558,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             }
             if (anyp) {
 #if defined(V_BLOCK)
-                const uint vj = (v_base + (b * blk_size + jj) * stride_v1) * 32u;
+                const uint vj = (v_base + KV_ROW(i3, (b * blk_size + jj)) * stride_v1) * 32u;
 #else
-                const uint vj = v_base + (b * blk_size + jj) * stride_v1;
+                const uint vj = v_base + KV_ROW(i3, (b * blk_size + jj)) * stride_v1;
 #endif
                 const float4 vv = load_v4(vj + 4 * d4);
                 [unroll] for (uint gd = 0; gd < GQ; gd++) {
@@ -618,9 +630,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #endif
         if (visible) {
 #if defined(K_BLOCK)
-            const uint kj = (k_base + j * stride_k1) * 32u;
+            const uint kj = (k_base + KV_ROW(i3, j) * stride_k1) * 32u;
 #else
-            const uint kj = k_base + j * stride_k1;
+            const uint kj = k_base + KV_ROW(i3, j) * stride_k1;
 #endif
             float d = 0.0f;
             for (uint a = 0; a < DK / 4; a++) {
@@ -681,9 +693,9 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const float pj = p_sh[jj];
             if (pj != 0.0f) {
 #if defined(V_BLOCK)
-                const uint vj = (v_base + (b * blk_size + jj) * stride_v1) * 32u;
+                const uint vj = (v_base + KV_ROW(i3, (b * blk_size + jj)) * stride_v1) * 32u;
 #else
-                const uint vj = v_base + (b * blk_size + jj) * stride_v1;
+                const uint vj = v_base + KV_ROW(i3, (b * blk_size + jj)) * stride_v1;
 #endif
                 acc += pj * load_v4(vj + 4 * d4);
             }
