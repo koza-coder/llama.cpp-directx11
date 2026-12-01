@@ -2236,7 +2236,8 @@ static int ggml_d3d11_encode_mul_mat_group(d3d11_device_ctx & dev, const ggml_cg
         int consumed = 1;
         if (!dev.no_fuse && ggml_can_fuse(cgraph, j, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
             ggml_tensor * addend = ggml_d3d11_fusable_addend(node, cgraph->nodes[j + 1]);
-            bool ok = addend != nullptr;
+            // b += mul_mat(a, b): the fused kernel would overwrite src1 while other workgroups still read it
+            bool ok = addend != nullptr && addend != node->src[1] && cgraph->nodes[j + 1]->data != node->src[1]->data;
             for (const auto & m : mats) {
                 ok = ok && addend != m.dst && addend != m.src0;
             }
