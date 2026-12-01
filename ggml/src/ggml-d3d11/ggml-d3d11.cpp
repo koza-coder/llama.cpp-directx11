@@ -3816,6 +3816,9 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
     if (sinks) {
         combine_defines.push_back("HAS_SINKS");
     }
+    if (rows) {
+        combine_defines.push_back("KV_ROWS");   // same cbuffer layout as pass 1: offset_rows, stride_r1 sit before blk_size
+    }
     d3d11_pipeline & combine = ggml_d3d11_get_pipeline(dev, "flash_attn", hlsl_flash_attn, combine_defines);
 
     for (uint64_t row0 = 0, n = 0; row0 < n_rows; row0 += n) {
