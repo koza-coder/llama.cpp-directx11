@@ -43,6 +43,24 @@ float erf_approx(float x) {
     return s * y;
 }
 
+// log(1 + x); the atanh series 2*y*(1 + y^2/3 + ... + y^12/13), y = x/(2+x), keeps the precision that log(1 + x)
+// loses for x in [-0.5, 1] (upstream b12f22d2f, Vulkan utils.glsl log1p; softplus of very negative x)
+float ggml_log1p(float x) {
+    float y  = x / (2.0f + x);
+    float y2 = y * y;
+    float p  = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    float s = 2.0f * y * p;
+    float l = log(1.0f + x);
+    float r = (x >= -0.5f && x <= 1.0f) ? s : l;
+    return abs(x) < 2.5e-38f ? x : r;
+}
+
 float apply(float x) {
 #if defined(ABS)
     return abs(x);
@@ -79,7 +97,7 @@ float apply(float x) {
 #elif defined(GELU_ERF)
     return 0.5f * x * (1.0f + erf_approx(x * 0.7071067811865476f));
 #elif defined(SOFTPLUS)
-    return x > 20.0f ? x : log(1.0f + exp(x));
+    return x > 20.0f ? x : ggml_log1p(exp(x));
 #elif defined(EXPM1)
     return exp(x) - 1.0f;
 #elif defined(FLOOR)
