@@ -2236,7 +2236,8 @@ static int ggml_d3d11_encode_mul_mat_group(d3d11_device_ctx & dev, const ggml_cg
         int consumed = 1;
         if (!dev.no_fuse && ggml_can_fuse(cgraph, j, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
             ggml_tensor * addend = ggml_d3d11_fusable_addend(node, cgraph->nodes[j + 1]);
-            bool ok = addend != nullptr;
+            // b += mul_mat(a, b): the fused kernel would overwrite src1 while other workgroups still read it
+            bool ok = addend != nullptr && addend != node->src[1] && cgraph->nodes[j + 1]->data != node->src[1]->data;
             for (const auto & m : mats) {
                 ok = ok && addend != m.dst && addend != m.src0;
             }
@@ -5122,6 +5123,11 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
         case GGML_OP_MUL_MAT:
             {
+                // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
+                // have one) are not implemented
+                if (op->src[2] != nullptr || op->src[3] != nullptr) {
+                    return false;
+                }
                 // mat-vec kernel, any column count in chunks of 4; contiguous rows required
                 const bool quant = ggml_is_quantized(src0->type);
                 return ggml_d3d11_mul_mat_vec_type(src0->type) &&
@@ -5268,6 +5274,10 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    ggml_nelements(op) <= UINT32_MAX;
         case GGML_OP_MUL_MAT_ID:
             {
+                // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
+                if (op->src[3] != nullptr || op->src[4] != nullptr) {
+                    return false;
+                }
                 const ggml_tensor * ids = op->src[2];
                 const bool quant = ggml_is_quantized(src0->type);
                 return ggml_d3d11_mul_mat_vec_type(src0->type) && src1->type == GGML_TYPE_F32 &&
@@ -5288,6 +5298,10 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_GATED_DELTA_NET:
             {
+                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
+                if (ggml_get_op_params_i32(op, 1) != 0) {
+                    return false;
+                }
                 // f32 everywhere, rows of S_v (a multiple of 4, <= 512) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
                 bool ok = op->type == GGML_TYPE_F32 && v->ne[0] % 4 == 0 && v->ne[0] <= 512 &&
@@ -5509,6 +5523,10 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
             {
                 // K/V row lists (ggml_flash_attn_ext_rows) are not supported
                 if (op->src[5] != nullptr) {
+                    return false;
+                }
+                // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented
+                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
                     return false;
                 }
                 // f32/f16 KV, f16 mask, head sizes up to 576 and multiples of 4; contiguous rows and a contiguous dst
