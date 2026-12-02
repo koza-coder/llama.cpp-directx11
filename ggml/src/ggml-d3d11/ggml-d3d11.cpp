@@ -589,6 +589,17 @@ static std::vector<D3D_SHADER_MACRO> ggml_d3d11_macros(const std::vector<std::st
     return macros;
 }
 
+// copies a file of the old name to the new name; where that fails (cache folder not writable) the old file is used in place
+static std::wstring ggml_d3d11_adopt_old_file(const std::wstring & old_file, const std::wstring & file) {
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(old_file.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        !CopyFileW(old_file.c_str(), file.c_str(), TRUE) &&
+        GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {   // another process may have just made it
+        return old_file;
+    }
+    return file;
+}
+
 // The file name is a hash of the PREPROCESSED source and the FXC flags. D3DPreprocess runs with the same defines as
 // the compile; "#line" lines, blank lines and leading/trailing blanks are dropped. An edit to a comment, to the
 // #if block of other variants or to the line numbers then recompiles only the variants whose code really changed
@@ -641,11 +652,7 @@ static std::wstring ggml_d3d11_shader_cache_file(const char * source, const std:
         }
         auto st = stored.find(h);
         if (st != stored.end()) {
-            const std::wstring file = ggml_d3d11_hash_file(dir, st->second);
-            if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
-                GetFileAttributesW(old_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                CopyFileW(old_file.c_str(), file.c_str(), TRUE);
-            }
+            const std::wstring file = ggml_d3d11_adopt_old_file(old_file, ggml_d3d11_hash_file(dir, st->second));
             memo[h] = file;
             return file;
         }
@@ -684,10 +691,7 @@ static std::wstring ggml_d3d11_shader_cache_file(const char * source, const std:
             fprintf(f, "%016llx %016llx\n", (unsigned long long) h, (unsigned long long) k);
             fclose(f);
         }
-        if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES &&
-            GetFileAttributesW(old_file.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            CopyFileW(old_file.c_str(), file.c_str(), TRUE);
-        }
+        file = ggml_d3d11_adopt_old_file(old_file, file);
     }
     std::lock_guard<std::mutex> lock(memo_mutex);
     memo[h] = file;
