@@ -3683,6 +3683,7 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
     ggml_tensor * v     = dst->src[2];
     ggml_tensor * mask  = dst->src[3];
     ggml_tensor * sinks = dst->src[4];
+    ggml_tensor * rows  = dst->src[5];   // ggml_flash_attn_ext_rows: K/V row list per q slice
 
     float       scale         = ggml_get_op_params_f32(dst, 0);
     const float max_bias      = ggml_get_op_params_f32(dst, 1);
@@ -3704,12 +3705,16 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
     if (logit_softcap != 0.0f) {
         defines.push_back("SOFTCAP");
     }
+    if (rows) {
+        defines.push_back("KV_ROWS");
+    }
     const d3d11_binding bq = ggml_d3d11_bind_tensor(q);
     const d3d11_binding bk = ggml_d3d11_bind_tensor(k);
     const d3d11_binding bv = ggml_d3d11_bind_tensor(v);
     const d3d11_binding bm = mask ? ggml_d3d11_bind_tensor(mask) : d3d11_binding{ 0, 0 };
     const d3d11_binding bs = sinks ? ggml_d3d11_bind_tensor(sinks) : d3d11_binding{ 0, 0 };
     const d3d11_binding bd = ggml_d3d11_bind_tensor(dst);
+    const d3d11_binding br = rows ? ggml_d3d11_bind_tensor(rows) : d3d11_binding{ 0, 0 };
     const size_t        tk = ggml_type_size(k->type);
     const size_t        tv = ggml_type_size(v->type);
 
@@ -3759,6 +3764,8 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
     const float    m0          = powf(2.0f, -(max_bias) / n_head_log2);
     const float    m1          = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
+    const uint32_t n_kv_cols = (uint32_t) (rows ? rows->ne[0] : k->ne[1]);   // KV_ROWS: mask columns
+
     std::vector<uint32_t> params = {
         bq.elem_offset, bk.elem_offset, bv.elem_offset, mask ? bm.elem_offset : 0u, sinks ? bs.elem_offset : 0u, bd.elem_offset,
         (uint32_t) (q->nb[1] / 4), (uint32_t) (q->nb[2] / 4), (uint32_t) (q->nb[3] / 4),
@@ -3766,16 +3773,19 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
         (uint32_t) (v->nb[1] / tv), (uint32_t) (v->nb[2] / tv), (uint32_t) (v->nb[3] / tv),
         mask ? (uint32_t) (mask->nb[1] / 2) : 0u, mask ? (uint32_t) (mask->nb[2] / 2) : 0u, mask ? (uint32_t) (mask->nb[3] / 2) : 0u,
         mask ? (uint32_t) mask->ne[2] : 1u, mask ? (uint32_t) mask->ne[3] : 1u,
-        (uint32_t) q->ne[1], n_head, (uint32_t) k->ne[1],
+        (uint32_t) q->ne[1], n_head, n_kv_cols,
         (uint32_t) (q->ne[2] / k->ne[2]), (uint32_t) (q->ne[3] / k->ne[3]),
         (uint32_t) (q->ne[2] / v->ne[2]), (uint32_t) (q->ne[3] / v->ne[3]),
         ggml_d3d11_u32_from_f32(scale), ggml_d3d11_u32_from_f32(max_bias), ggml_d3d11_u32_from_f32(logit_softcap),
         ggml_d3d11_u32_from_f32(n_head_log2), ggml_d3d11_u32_from_f32(m0), ggml_d3d11_u32_from_f32(m1),
         blk, 0, 0, 0,   // blk_size, n_blocks, row0, n_rows
     };
+    if (rows) {   // offset_rows, stride_r1 sit before blk_size (KV_ROWS only)
+        params.insert(params.end() - 4, { br.elem_offset, (uint32_t) (rows->nb[1] / sizeof(int32_t)) });
+    }
     const size_t row0_idx = params.size() - 2;
 
-    const uint32_t n_kv     = (uint32_t) k->ne[1];
+    const uint32_t n_kv     = n_kv_cols;
     const uint32_t n_blocks = CEIL_DIV(n_kv, blk);
     params[row0_idx - 1]    = n_blocks;
 
@@ -3806,6 +3816,9 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
     if (sinks) {
         combine_defines.push_back("HAS_SINKS");
     }
+    if (rows) {
+        combine_defines.push_back("KV_ROWS");   // same cbuffer layout as pass 1: offset_rows, stride_r1 sit before blk_size
+    }
     d3d11_pipeline & combine = ggml_d3d11_get_pipeline(dev, "flash_attn", hlsl_flash_attn, combine_defines);
 
     for (uint64_t row0 = 0, n = 0; row0 < n_rows; row0 += n) {
@@ -3831,7 +3844,10 @@ static void ggml_d3d11_flash_attn_ext(d3d11_device_ctx & dev, ggml_tensor * dst)
             }
             ggml_d3d11_begin(dev, true);
         }
-        const std::vector<D3D11_GPU_VIRTUAL_ADDRESS> uavs = { bq.va, bk.va, bv.va, bm.va, bs.va, bd.va, tmp_va };
+        std::vector<D3D11_GPU_VIRTUAL_ADDRESS> uavs = { bq.va, bk.va, bv.va, bm.va, bs.va, bd.va, tmp_va };
+        if (rows) {
+            uavs.push_back(br.va);
+        }
         ggml_d3d11_dispatch(dev, pipeline, params, uavs,
                             decode ? (uint32_t) (n / gq) * n_blocks : CEIL_DIV((uint32_t) n * n_blocks, (uint32_t) D3D11_FLASH_ATTN_WG));
         ggml_d3d11_dispatch(dev, combine, params, uavs, CEIL_DIV((uint32_t) n * (uint32_t) (v->ne[0] / 4), (uint32_t) D3D11_FLASH_ATTN_WG));   // exp1047: a thread per 4 output values
@@ -5521,8 +5537,8 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    src1->type == op->type && ggml_nelements(op) <= UINT32_MAX;
         case GGML_OP_FLASH_ATTN_EXT:
             {
-                // K/V row lists (ggml_flash_attn_ext_rows) are not supported
-                if (op->src[5] != nullptr) {
+                // K/V row lists (ggml_flash_attn_ext_rows): contiguous I32 [n_cols, n_slices]
+                if (op->src[5] != nullptr && (op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5]))) {
                     return false;
                 }
                 // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented
