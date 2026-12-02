@@ -61,6 +61,16 @@ float ggml_log1p(float x) {
     return abs(x) < 2.5e-38f ? x : r;
 }
 
+#if defined(ELU) || defined(EXPM1)
+// exp(x) - 1 loses precision near zero: Taylor series there (as upstream Vulkan, #33226)
+float ggml_expm1(float x) {
+    if (abs(x) <= 0.25f) {
+        return x * (1.0f + x * (0.5f + x * ((1.0f / 6.0f) + x * ((1.0f / 24.0f) + x * ((1.0f / 120.0f) + x * (1.0f / 720.0f))))));
+    }
+    return exp(x) - 1.0f;
+}
+#endif
+
 float apply(float x) {
 #if defined(ABS)
     return abs(x);
@@ -75,7 +85,7 @@ float apply(float x) {
 #elif defined(RELU)
     return x > 0.0f ? x : 0.0f;
 #elif defined(ELU)
-    return x > 0.0f ? x : exp(x) - 1.0f;
+    return x > 0.0f ? x : ggml_expm1(x);
 #elif defined(HARDSIGMOID)
     return min(1.0f, max(0.0f, (x + 3.0f) / 6.0f));
 #elif defined(SIGMOID)
@@ -99,7 +109,7 @@ float apply(float x) {
 #elif defined(SOFTPLUS)
     return x > 20.0f ? x : ggml_log1p(exp(x));
 #elif defined(EXPM1)
-    return exp(x) - 1.0f;
+    return ggml_expm1(x);
 #elif defined(FLOOR)
     return floor(x);
 #elif defined(CEIL)

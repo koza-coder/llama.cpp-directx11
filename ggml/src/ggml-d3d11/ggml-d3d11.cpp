@@ -5686,7 +5686,8 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                     return false;
             }
         case GGML_OP_UNARY:
-            return ggml_d3d11_unary_supported(ggml_get_unary_op(op)) && src0->type == op->type &&
+            // the kernel writes dst densely: refuse in-place on a non-contiguous view
+            return ggml_d3d11_unary_supported(ggml_get_unary_op(op)) && src0->type == op->type && ggml_is_contiguous(op) &&
                    (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && ctx->caps.native_16bit));
         case GGML_OP_CLAMP:
         case GGML_OP_SQR:
@@ -5694,7 +5695,7 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
         case GGML_OP_LOG:
         case GGML_OP_SIN:
         case GGML_OP_COS:
-            return src0->type == op->type &&
+            return src0->type == op->type && ggml_is_contiguous(op) &&
                    (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && ctx->caps.native_16bit));
         case GGML_OP_GET_ROWS:
             if (src1->type != GGML_TYPE_I32) {
