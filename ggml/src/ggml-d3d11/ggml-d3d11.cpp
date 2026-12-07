@@ -2969,18 +2969,24 @@ static void ggml_d3d11_dsv4_hc_pre(d3d11_device_ctx & dev, ggml_tensor * dst) {
     ggml_d3d11_dispatch(dev, pipeline, params, { bx.va, bw.va, bd.va }, CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
 }
 
-static void ggml_d3d11_dsv4_hc_post(d3d11_device_ctx & dev, ggml_tensor * dst) {
+// gate_raw != nullptr: the post weights are gate_out * sigmoid(gate_in * gate_raw) (fused chain), dst->src[2] is not read
+static void ggml_d3d11_dsv4_hc_post(d3d11_device_ctx & dev, ggml_tensor * dst, ggml_tensor * gate_raw = nullptr,
+                                    float gate_in = 1.0f, float gate_out = 1.0f) {
     ggml_tensor * x = dst->src[0];
     ggml_tensor * r = dst->src[1];
-    ggml_tensor * p = dst->src[2];
+    ggml_tensor * p = gate_raw ? gate_raw : dst->src[2];
     ggml_tensor * c = dst->src[3];
 
     std::vector<std::string> defines;
     if (c) {
         defines.push_back("HAS_COMB");
     }
-    d3d11_pipeline & pipeline =
-        ggml_d3d11_get_pipeline(dev, c ? "dsv4_hc_post_comb" : "dsv4_hc_post", hlsl_dsv4_hc_post, defines);
+    if (gate_raw) {
+        defines.push_back("GATE");
+    }
+    d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(
+        dev, gate_raw ? (c ? "dsv4_hc_post_comb_gate" : "dsv4_hc_post_gate") : (c ? "dsv4_hc_post_comb" : "dsv4_hc_post"),
+        hlsl_dsv4_hc_post, defines);
     const d3d11_binding bx = ggml_d3d11_bind_tensor(x);
     const d3d11_binding br = ggml_d3d11_bind_tensor(r);
     const d3d11_binding bp = ggml_d3d11_bind_tensor(p);
@@ -2996,7 +3002,7 @@ static void ggml_d3d11_dsv4_hc_post(d3d11_device_ctx & dev, ggml_tensor * dst) {
         (uint32_t) (c ? c->nb[0] / 4 : 0), (uint32_t) (c ? c->nb[1] / 4 : 0), (uint32_t) (c ? c->nb[2] / 4 : 0),
         (uint32_t) (dst->nb[0] / 4), (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4),
         (uint32_t) x->ne[0], (uint32_t) r->ne[1],
-        ne,
+        ne, ggml_d3d11_u32_from_f32(gate_in), ggml_d3d11_u32_from_f32(gate_out),
     };
     ggml_d3d11_dispatch(dev, pipeline, params, { bx.va, br.va, bp.va, bc.va, bd.va },
                         CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
@@ -4239,6 +4245,48 @@ static int ggml_d3d11_encode_nodes(d3d11_device_ctx & dev, const ggml_cgraph * c
     return n;
 }
 
+// [SCALE ->] SIGMOID -> SCALE feeding DSV4_HC_POST src[2] (qwen4exp hc_combine; upstream CUDA fusion.cu: 4-op chain, and
+// the 3-op chain of a8fd0643e when the inject was already scaled in hc_mix): one dispatch, the weights are computed in the
+// kernel. exp1386 (port of exp1383). GGML_D3D11_NO_FUSE=1 encodes every node on its own. Returns the number of nodes consumed, 0 = no match.
+static int ggml_d3d11_encode_hc_post_gate(d3d11_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    if (dev.no_fuse) {
+        return 0;
+    }
+    const bool four = cgraph->nodes[i]->op == GGML_OP_SCALE;
+    const int  n    = four ? 4 : 3;
+    if (four) {
+        if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 3 }) ||
+            !ggml_check_edges(cgraph, i, { { 1, 0, 0 }, { 2, 0, 1 }, { 3, 2, 2 } })) {
+            return 0;
+        }
+    } else {
+        if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 }) ||
+            !ggml_check_edges(cgraph, i, { { 1, 0, 0 }, { 2, 2, 1 } })) {
+            return 0;
+        }
+    }
+    const ggml_tensor * scale_in  = four ? cgraph->nodes[i] : nullptr;
+    const ggml_tensor * sigmoid   = cgraph->nodes[four ? i + 1 : i];
+    const ggml_tensor * scale_out = cgraph->nodes[i + n - 2];
+    ggml_tensor *       hc_post   = cgraph->nodes[i + n - 1];
+    ggml_tensor *       raw       = four ? scale_in->src[0] : sigmoid->src[0];
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
+        (scale_in != nullptr && ggml_get_op_params_f32(scale_in, 1) != 0.0f) || raw->type != GGML_TYPE_F32 ||
+        scale_out->type != GGML_TYPE_F32 || !ggml_are_same_shape(raw, scale_out) || hc_post->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    // the allocator may reuse the memory of the dead raw weights for hc_post's output: the fused kernel still reads them
+    // while other threads write, so the two byte ranges must not overlap (upstream: ggml_cuda_check_fusion_memory_ranges)
+    const char * ra = (const char *) raw->data;
+    const char * da = (const char *) hc_post->data;
+    if (ra < da + ggml_nbytes(hc_post) && da < ra + ggml_nbytes(raw)) {
+        return 0;
+    }
+    ggml_d3d11_dsv4_hc_post(dev, hc_post, raw, scale_in ? ggml_get_op_params_f32(scale_in, 0) : 1.0f,
+                            ggml_get_op_params_f32(scale_out, 0));
+    return n;
+}
+
 static int ggml_d3d11_encode_nodes_inner(d3d11_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     // a node that is not marked for compute belongs to a branch ggml_build_forward_select did not pick, or an
@@ -4248,6 +4296,12 @@ static int ggml_d3d11_encode_nodes_inner(d3d11_device_ctx & dev, const ggml_cgra
         return 1;
     }
     if (!ggml_is_empty(node)) {
+        if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY) {
+            const int n = ggml_d3d11_encode_hc_post_gate(dev, cgraph, i);
+            if (n > 0) {
+                return n;
+            }
+        }
         if (node->op == GGML_OP_MUL_MAT) {
             return ggml_d3d11_encode_mul_mat_group(dev, cgraph, i);
         }
