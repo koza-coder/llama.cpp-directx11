@@ -4,7 +4,8 @@
 // in the residuals.
 //   dst[i0, idst, it] = x[i0, it] * post[idst, it] + sum over isrc of residual[i0, isrc, it] * comb[idst, isrc, it]
 // Without a comb matrix the mixing is the identity, so each stream just keeps its own residual.
-// One thread per destination element. defines: HAS_COMB
+// One thread per destination element. defines: HAS_COMB, GATE (post = gate_out * sigmoid(gate_in * raw post):
+// the SCALE -> SIGMOID -> SCALE chain of qwen4exp's hc_combine, fused in; exp1383)
 
 #define x_buf  UAV_SLOT(0)
 #define r_buf  UAV_SLOT(1)   // residual
@@ -34,6 +35,8 @@ cbuffer Params : register(b0) {
     uint n_embd;
     uint hc;
     uint ne;
+    uint gate_in_bits;
+    uint gate_out_bits;
     uint nwg_x;
 };
 
@@ -48,7 +51,10 @@ void main(uint3 gid : SV_DispatchThreadID) {
     const uint it   = i / (n_embd * hc);
 
     const float xv = LOAD_F32(x_buf, offset_x + i0 * stride_x0 + it * stride_x1);
-    const float pv = LOAD_F32(p_buf, offset_p + idst * stride_p0 + it * stride_p1);
+    float pv = LOAD_F32(p_buf, offset_p + idst * stride_p0 + it * stride_p1);
+#ifdef GATE
+    pv = asfloat(gate_out_bits) * (1.0f / (1.0f + exp(-(asfloat(gate_in_bits) * pv))));
+#endif
 
     float sum = xv * pv;
 #ifdef HAS_COMB
