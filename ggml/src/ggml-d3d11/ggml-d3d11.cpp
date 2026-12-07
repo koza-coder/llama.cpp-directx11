@@ -5646,8 +5646,8 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                 if (op->src[5] != nullptr && (op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5]))) {
                     return false;
                 }
-                // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented
-                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+                // attention bias, dense or indexed (ggml_flash_attn_ext_set_bias: src[6] bias, src[7] indices) is not implemented
+                if (ggml_flash_attn_ext_has_bias(op)) {
                     return false;
                 }
                 // f32/f16 KV, f16 mask, head sizes up to 576 and multiples of 4; contiguous rows and a contiguous dst
