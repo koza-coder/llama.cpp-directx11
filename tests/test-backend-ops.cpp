@@ -5442,6 +5442,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
+    const bool    pre_scale; // false: the 3-op chain, post = 2*sigmoid(view of an already scaled tensor)
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5449,14 +5450,14 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
+        return pre_scale ? VARS_TO_STR4(n_embd, n_tokens, identity, gated) : VARS_TO_STR5(n_embd, n_tokens, identity, gated, pre_scale);
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
     bool run_whole_graph() override { return gated; }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool pre_scale = true)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), pre_scale(pre_scale) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -5468,8 +5469,15 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
         ggml_set_name(post, "post");
 
-        if (gated) {
+        if (gated && pre_scale) {
             post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
+        } else if (gated) {
+            // qwen4exp: the inject is the tail of the scaled lo_inject rows, so sigmoid reads a strided view
+            ggml_tensor * lo_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc + 3, n_tokens);
+            ggml_set_name(lo_inject, "lo_inject");
+            lo_inject = ggml_scale(ctx, lo_inject, 1.0f / (float) hc);
+            ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1], 3 * sizeof(float));
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
         }
 
         ggml_tensor * comb = nullptr;
@@ -12532,6 +12540,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true, false)); // Qwen4-Exp decode, 3-op gate chain (exp1383)
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -16110,6 +16119,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(4096, n_tokens));             // DeepSeek-V4-Flash
         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
+        test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true, false)); // Qwen4-Exp, 3-op gate chain (exp1383)
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
 
