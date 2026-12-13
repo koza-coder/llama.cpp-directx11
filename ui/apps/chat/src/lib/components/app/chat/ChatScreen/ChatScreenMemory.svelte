@@ -28,7 +28,7 @@
 
 {#if memoryStore.available}
 	<div
-		class="pointer-events-auto mx-auto mt-1 flex max-w-3xl flex-wrap items-center gap-x-3 gap-y-1 px-2 text-xs text-muted-foreground"
+		class="pointer-events-auto mx-auto mt-1 md:group-data-[chat-form-lifted]/chat-form-host:mt-[calc(34px+0.25rem)] flex max-w-3xl flex-wrap items-center gap-x-3 gap-y-1 px-2 text-xs text-muted-foreground"
 		data-testid="memt-memory-bar"
 	>
 		<label class="flex items-center gap-1.5">
