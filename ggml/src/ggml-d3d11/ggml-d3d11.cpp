@@ -1861,9 +1861,10 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
         defines.push_back("SRC1_F16");
     }
     // exp1253 (port of the D3D12 fp32 big tile): 128 x 64 tile, 8 x 4 values per thread, for prompts of 64+ columns.
-    // GGML_D3D11_BIGTILE=1 turns it on (test switch, default off until measured per vendor)
+    // GGML_D3D11_BIGTILE=1/0 forces it on/off. Default on for Moore Threads (0x1ed5; MTT S80 pp512 Qwen3.5-9B Q4_K_M 57.5 -> 150.5 t/s,
+    // MUL_MAT 2800/2800, exp1446/exp1450), off elsewhere until measured
     static const char * bt_env = getenv("GGML_D3D11_BIGTILE");
-    const bool bt_on = bt_env ? atoi(bt_env) != 0 : false;
+    const bool bt_on = bt_env ? atoi(bt_env) != 0 : dev.vendor_id == 0x1ed5;
     const bool big = bt_on && dst->ne[1] >= 64 && src0->ne[0] % 32 == 0 &&
                      (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
                       src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_F16);
