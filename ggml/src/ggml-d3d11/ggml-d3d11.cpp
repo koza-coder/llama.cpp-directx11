@@ -211,6 +211,7 @@ struct d3d11_device_ctx {
     size_t      dedicated_mem = 0;
     size_t      shared_mem    = 0;
     size_t      max_alloc     = D3D11_DEFAULT_MAX_ALLOC;
+    size_t      max_buffer    = D3D11_MAX_BUFFER_BYTES + 256;   // largest single buffer (exp1465: 256 MiB on Zhaoxin)
     d3d11_caps  caps;
 
     com_ptr<IDXGIAdapter1>       adapter;
@@ -359,6 +360,10 @@ static com_ptr<d3d11_res> ggml_d3d11_create_buffer(d3d11_device_ctx & dev, size_
     size = (size + 255) & ~(size_t) 255;
     if (size > D3D11_MAX_BUFFER_BYTES + 256) {
         GGML_LOG_ERROR("ggml_d3d11: buffer of %zu bytes is over the D3D11 raw view limit of 512 MiB\n", size);
+        return {};
+    }
+    if (size > dev.max_buffer) {
+        GGML_LOG_ERROR("ggml_d3d11: buffer of %zu bytes is over this device's limit of %zu MiB\n", size, dev.max_buffer >> 20);
         return {};
     }
     D3D11_BUFFER_DESC desc = {};
@@ -5811,6 +5816,14 @@ static bool ggml_backend_d3d11_device_supports_op(ggml_backend_dev_t dev, const 
         const ggml_tensor * t = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
         too_big = too_big || ggml_nbytes(t) > D3D11_MAX_BUFFER_BYTES + 256;
     }
+    // a device with a smaller single-buffer limit (Zhaoxin, exp1465): no tensor over it, segmented or not
+    if (ctx->max_buffer < D3D11_MAX_BUFFER_BYTES + 256) {
+        too_big = too_big || ggml_nbytes(op) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer;
+        for (int i = 0; i < GGML_MAX_SRC && op->src[i]; i++) {
+            const ggml_tensor * t = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
+            too_big = too_big || ggml_nbytes(t) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer;
+        }
+    }
     // exp1151: Zhaoxin ZX C-960 (0x1d17): packed types (bf16, f8, quantized) gave NaN / wrong values or crashed in CPY, CONT,
     // GET_ROWS, ADD (exp1147/exp1149/exp1150); only f32/f16/i32/i64 tensors stay on the GPU, plus MUL_MAT weights that passed (exp1150).
     // GGML_D3D11_ZX_MASK=0 turns it off.
@@ -5913,6 +5926,15 @@ static bool ggml_d3d11_init_device(d3d11_device_ctx & dev, ggml_backend_dev_t gg
         dev.fa_work       = std::max<uint64_t>(1, strtoull(env, nullptr, 10));
         dev.fa_work_fixed = true;
     }
+    // exp1465 (C-960, driver 10.17.19.58): any buffer over 256 MiB reads back wrong (also when written by a shader) and
+    // UpdateSubresource into it crashes in ZXEDX10_64.dll; 256 MiB exactly is fine. Weight buffers are max_alloc + slack.
+    if (dev.vendor_id == 0x1d17) {
+        dev.max_buffer = 256ull << 20;
+    }
+    if (const char * env = getenv("GGML_D3D11_MAX_BUFFER_MB")) {
+        dev.max_buffer = std::min((size_t) std::max(1, atoi(env)) << 20, (size_t) D3D11_MAX_BUFFER_BYTES + 256);
+    }
+    dev.max_alloc = std::min(dev.max_alloc, dev.max_buffer - 2 * D3D11_BINDING_ALIGNMENT);
     if (dev.vendor_id == 0x1d17) {
         dev.mm_tpr_max = 1;   // exp1105 r12: ZX C-960 mat-vec 1.9-5.7x faster with one thread per row (no groupshared reduction)
     }
