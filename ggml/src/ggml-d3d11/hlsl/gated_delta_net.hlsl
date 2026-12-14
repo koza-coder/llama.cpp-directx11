@@ -66,6 +66,10 @@ cbuffer Params : register(b0) {
     uint nwg_x;
 };
 
+// variants listed without LANES (old shaders.txt prewarm lists) are the one-thread-per-row case
+#ifndef LANES
+#define LANES 1
+#endif
 // LANES threads share one state row (S_V % (4 * LANES) == 0): lane l holds the float4 columns l, l + LANES, ...
 // The two dot products per token are summed through groupshared memory; red_k and red_q alternate, so two
 // barriers per token suffice (a buffer is rewritten only after the other one's barrier). Threads past n_rows
