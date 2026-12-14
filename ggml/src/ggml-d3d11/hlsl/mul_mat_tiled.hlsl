@@ -146,6 +146,29 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         }
     }
 
+#if defined(SRC0_Q5_K)
+    // exp1459: as exp1458 for Q5_K; the 32 qh bytes serve all 8 sub-blocks of a super-block, so they load once per 256 weights too
+    uint  q5k_blk = 0xFFFFFFFFu;
+    float q5k_d = 0.0f, q5k_dmin = 0.0f;
+    uint  q5k_sc0 = 0u, q5k_sc1 = 0u, q5k_sc2 = 0u;
+    uint  q5k_q[A_ELEMS / 4], q5k_h[A_ELEMS / 4];
+    [unroll] for (uint q5k_j = 0; q5k_j < A_ELEMS / 4; q5k_j++) {
+        q5k_q[q5k_j] = 0u;
+        q5k_h[q5k_j] = 0u;
+    }
+#endif
+#if defined(SRC0_Q6_K)
+    // exp1459: Q6_K: d once per super-block; qh once per half (4 sub-blocks share it, 2 bits each); the ql words of
+    // sub-blocks t = 0 and 1 of a half are kept for t = 2 and 3 (their high nibbles)
+    uint  q6k_blk = 0xFFFFFFFFu;
+    float q6k_d = 0.0f;
+    uint  q6k_l0[A_ELEMS / 4], q6k_l1[A_ELEMS / 4], q6k_h[A_ELEMS / 4];
+    [unroll] for (uint q6k_j = 0; q6k_j < A_ELEMS / 4; q6k_j++) {
+        q6k_l0[q6k_j] = 0u;
+        q6k_l1[q6k_j] = 0u;
+        q6k_h[q6k_j]  = 0u;
+    }
+#endif
 #if defined(SRC0_Q4_K)
     // exp1458 (idea from ds4 QWEN38_Q4_REGISTER_REUSE): the super-block header is loaded once per 256 weights (every 8th k step),
     // and the nibble words of an even sub-block are kept for the odd one (same bytes, high nibbles). Same arithmetic, same bits.
@@ -260,14 +283,23 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const uint blk  = kt / 256;
             const uint s    = (kt % 256) / 32;
             const uint base = (a_batch + a_r * stride_01 + blk) * 176;
-            uint w;
-            LOAD_U32_UNALIGNED(src0, base, w);
-            const float d    = f16tof32(w & 0xFFFFu);
-            const float dmin = f16tof32(w >> 16);
-            uint sc0, sc1, sc2;
-            LOAD_U32_UNALIGNED(src0, base + 4, sc0);
-            LOAD_U32_UNALIGNED(src0, base + 8, sc1);
-            LOAD_U32_UNALIGNED(src0, base + 12, sc2);
+            const uint  e0    = a_part * A_ELEMS;
+            if (blk != q5k_blk) {   // uniform: every thread is at the same kt
+                uint w;
+                LOAD_U32_UNALIGNED(src0, base, w);
+                q5k_d    = f16tof32(w & 0xFFFFu);
+                q5k_dmin = f16tof32(w >> 16);
+                LOAD_U32_UNALIGNED(src0, base + 4, q5k_sc0);
+                LOAD_U32_UNALIGNED(src0, base + 8, q5k_sc1);
+                LOAD_U32_UNALIGNED(src0, base + 12, q5k_sc2);
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, base + 16 + e0 + 4 * j, q5k_h[j]);
+                }
+                q5k_blk = blk;
+            }
+            const float d    = q5k_d;
+            const float dmin = q5k_dmin;
+            const uint sc0 = q5k_sc0, sc1 = q5k_sc1, sc2 = q5k_sc2;
             uint sc, mn;
             if (s < 4) {
                 sc = byte_of(sc0, s) & 63u;
@@ -279,13 +311,14 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const float dl    = d * (float) sc;
             const float ml    = dmin * (float) mn;
             const uint  shift = (s & 1u) * 4u;
-            const uint  e0    = a_part * A_ELEMS;
             const uint  qbase = base + 48 + 32 * (s / 2) + e0;
-            const uint  hbase = base + 16 + e0;
+            if ((s & 1u) == 0u) {   // even sub-block: load the words; the odd one reuses them
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q5k_q[j]);
+                }
+            }
             [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
-                uint q, qh;
-                LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q);
-                LOAD_U32_UNALIGNED(src0, hbase + 4 * j, qh);
+                const uint q = q5k_q[j], qh = q5k_h[j];
                 [unroll] for (uint b = 0; b < 4; b++) {
                     const uint v = ((byte_of(q, b) >> shift) & 0xFu) | (((byte_of(qh, b) >> s) & 1u) << 4);
                     vals[j * 4 + b] = dl * (float) v - ml;
@@ -299,9 +332,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const uint t    = s % 4;
             const uint e0   = a_part * A_ELEMS;
             const uint base = (a_batch + a_r * stride_01 + blk) * 210;
-            uint dbits;
-            LOAD_U16_UNALIGNED(src0, base + 208, dbits);
-            const float d = f16tof32(dbits);
+            if (blk != q6k_blk) {   // uniform: every thread is at the same kt
+                uint dbits;
+                LOAD_U16_UNALIGNED(src0, base + 208, dbits);
+                q6k_d   = f16tof32(dbits);
+                q6k_blk = blk;
+            }
+            const float d = q6k_d;
             const uint  ql_base = base + 64 * h + 32 * (t & 1u) + e0;
             const uint  qh_base = base + 128 + 32 * h + e0;
             const uint  lshift  = (t >> 1) * 4u;
@@ -310,10 +347,23 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             LOAD_U32_UNALIGNED(src0, base + 192 + 8 * h + 2 * t, scw);
             const float d0 = d * (float) sbyte_of(scw, 0);
             const float d1 = d * (float) sbyte_of(scw, 1);
+            if (t == 0u) {   // first sub-block of a half: its qh bytes serve all 4
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, qh_base + 4 * j, q6k_h[j]);
+                }
+            }
+            if (t == 0u) {
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, ql_base + 4 * j, q6k_l0[j]);
+                }
+            } else if (t == 1u) {
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, ql_base + 4 * j, q6k_l1[j]);
+                }
+            }
             [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
-                uint ql, qh;
-                LOAD_U32_UNALIGNED(src0, ql_base + 4 * j, ql);
-                LOAD_U32_UNALIGNED(src0, qh_base + 4 * j, qh);
+                const uint ql = (t & 1u) ? q6k_l1[j] : q6k_l0[j];
+                const uint qh = q6k_h[j];
                 const float dsc = (e0 + 4 * j < 16) ? d0 : d1;
                 [unroll] for (uint b = 0; b < 4; b++) {
                     const int q = (int) (((byte_of(ql, b) >> lshift) & 0xFu) | (((byte_of(qh, b) >> hshift) & 3u) << 4)) - 32;
