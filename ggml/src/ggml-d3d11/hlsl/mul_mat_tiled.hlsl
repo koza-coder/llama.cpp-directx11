@@ -380,7 +380,8 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync();
 
 #if HALF_ON
-        [unroll] for (uint kp = 0; kp < TILE_K / 2; kp++) {
+        // exp1443: [loop] here: FXC O3 2.4 s per variant instead of > 5 min with the 16 steps unrolled (S80 PC)
+        [loop] for (uint kp = 0; kp < TILE_K / 2; kp++) {
             uint a2[REG_M], b2[REG_N];
             [unroll] for (uint im2 = 0; im2 < REG_M; im2++) {
                 a2[im2] = Atile[kp][BT_ROW(im2)];
