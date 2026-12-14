@@ -303,7 +303,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #elif defined(SRC0_F16)
             // exp1177: F16 weights in the big tile (host: k % 32 == 0, no DP4a); F16_AL = every row starts 4-byte aligned
             const uint hb = (a_batch + a_r * stride_01 + kt + a_part * A_ELEMS) * 2;
-#if defined(F16_AL) && (A_ELEMS % 8 == 0)
+#if defined(F16_AL) && (A_ELEMS == 32 || A_ELEMS == 16 || A_ELEMS == 8)   // FXC: no % in #if (exp1448)
             [unroll] for (uint j = 0; j < A_ELEMS / 8; j++) {
                 const uint4 w = src0.Load4(hb + 16 * j);
                 vals[j * 8 + 0] = f16tof32(w.x & 0xFFFFu); vals[j * 8 + 1] = f16tof32(w.x >> 16);
