@@ -5918,7 +5918,12 @@ static bool ggml_d3d11_init_device(d3d11_device_ctx & dev, ggml_backend_dev_t gg
         dev.submit_batch = std::max(1, atoi(env));
     }
     // the test runner passes only GGML_D3D12_* variables, so these two are read under both names
-    if (getenv("GGML_D3D11_NO_FUSE") != nullptr || getenv("GGML_D3D12_NO_FUSE") != nullptr) {
+    // exp1475 (C-960, 8 UAVs): fused mat-vec + bias put weight and bias of one buffer into one dispatch, so the weight
+    // was copied first (alias copy, 68 % of GPU time, prompt 25.5 s); unfused: prompt 2.3 s, tg 2.76 -> 2.92 t/s.
+    // Default off on Zhaoxin; GGML_D3D11_NO_FUSE=0 turns fusion back on there.
+    if (const char * env = getenv("GGML_D3D11_NO_FUSE") ? getenv("GGML_D3D11_NO_FUSE") : getenv("GGML_D3D12_NO_FUSE")) {
+        dev.no_fuse = strcmp(env, "0") != 0;
+    } else if (dev.vendor_id == 0x1d17) {
         dev.no_fuse = true;
     }
     // fixed flash attention work budget per submission (no adaptation); for tests of the chunked path
