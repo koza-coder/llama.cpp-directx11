@@ -146,6 +146,17 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         }
     }
 
+#if defined(SRC0_Q4_K)
+    // exp1458 (idea from ds4 QWEN38_Q4_REGISTER_REUSE): the super-block header is loaded once per 256 weights (every 8th k step),
+    // and the nibble words of an even sub-block are kept for the odd one (same bytes, high nibbles). Same arithmetic, same bits.
+    uint  q4k_blk = 0xFFFFFFFFu;
+    float q4k_d = 0.0f, q4k_dmin = 0.0f;
+    uint  q4k_sc0 = 0u, q4k_sc1 = 0u, q4k_sc2 = 0u;
+    uint  q4k_q[A_ELEMS / 4];
+    [unroll] for (uint q4k_j = 0; q4k_j < A_ELEMS / 4; q4k_j++) {
+        q4k_q[q4k_j] = 0u;
+    }
+#endif
     for (uint kt = 0; kt < k; kt += TILE_K) {
         if (a_part < A_SPLIT) {
         float vals[A_ELEMS];
@@ -207,14 +218,19 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const uint blk  = kt / 256;
             const uint s    = (kt % 256) / 32;
             const uint base = (a_batch + a_r * stride_01 + blk) * 144;
-            uint w;
-            LOAD_U32_UNALIGNED(src0, base, w);
-            const float d    = f16tof32(w & 0xFFFFu);
-            const float dmin = f16tof32(w >> 16);
-            uint sc0, sc1, sc2;
-            LOAD_U32_UNALIGNED(src0, base + 4, sc0);
-            LOAD_U32_UNALIGNED(src0, base + 8, sc1);
-            LOAD_U32_UNALIGNED(src0, base + 12, sc2);
+            if (blk != q4k_blk) {   // uniform: every thread is at the same kt
+                uint w;
+                LOAD_U32_UNALIGNED(src0, base, w);
+                q4k_d    = f16tof32(w & 0xFFFFu);
+                q4k_dmin = f16tof32(w >> 16);
+                LOAD_U32_UNALIGNED(src0, base + 4, q4k_sc0);
+                LOAD_U32_UNALIGNED(src0, base + 8, q4k_sc1);
+                LOAD_U32_UNALIGNED(src0, base + 12, q4k_sc2);
+                q4k_blk = blk;
+            }
+            const float d    = q4k_d;
+            const float dmin = q4k_dmin;
+            const uint sc0 = q4k_sc0, sc1 = q4k_sc1, sc2 = q4k_sc2;
             uint sc, mn;
             if (s < 4) {
                 sc = byte_of(sc0, s) & 63u;
@@ -227,9 +243,13 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             const float ml    = dmin * (float) mn;
             const uint  shift = (s & 1u) * 4u;
             const uint  qbase = base + 16 + 32 * (s / 2) + a_part * A_ELEMS;
+            if ((s & 1u) == 0u) {   // even sub-block: load the words; the odd one reuses them
+                [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
+                    LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q4k_q[j]);
+                }
+            }
             [unroll] for (uint j = 0; j < A_ELEMS / 4; j++) {
-                uint q;
-                LOAD_U32_UNALIGNED(src0, qbase + 4 * j, q);
+                const uint q = q4k_q[j];
                 [unroll] for (uint b = 0; b < 4; b++) {
                     vals[j * 4 + b] = dl * (float) ((byte_of(q, b) >> shift) & 0xFu) - ml;
                 }
