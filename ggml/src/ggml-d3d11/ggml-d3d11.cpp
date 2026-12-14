@@ -1860,11 +1860,28 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
     if (src1->type == GGML_TYPE_F16) {
         defines.push_back("SRC1_F16");
     }
-    if (src0->ne[0] % 32 != 0) {
-        defines.push_back("K_TAIL");   // exp685: last K tile guarded (F32 / F16 weights only, see ggml_d3d11_use_tiled_tail)
-    }
-    if (ggml_d3d11_tile_m(src0->type) != 64) {
-        defines.push_back("TILE_M=" + std::to_string(ggml_d3d11_tile_m(src0->type)));
+    // exp1253 (port of the D3D12 fp32 big tile): 128 x 64 tile, 8 x 4 values per thread, for prompts of 64+ columns.
+    // GGML_D3D11_BIGTILE=1/0 forces it on/off. Default on for Moore Threads (0x1ed5; MTT S80 pp512 Qwen3.5-9B Q4_K_M 57.5 -> 150.5 t/s,
+    // MUL_MAT 2800/2800, exp1446/exp1450), off elsewhere until measured
+    static const char * bt_env = getenv("GGML_D3D11_BIGTILE");
+    const bool bt_on = bt_env ? atoi(bt_env) != 0 : dev.vendor_id == 0x1ed5;
+    const bool big = bt_on && dst->ne[1] >= 64 && src0->ne[0] % 32 == 0 &&
+                     (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
+                      src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_F16);
+    const uint32_t tile_m = big ? 128u : ggml_d3d11_tile_m(src0->type);
+    const uint32_t tile_n = big ? 64u : 32u;
+    if (big) {
+        for (const char * d : { "BIG_TILE", "BT_TM=128", "BT_TN=64", "BT_RM=8", "BT_RN=4", "BT_LAYOUT=1", "BT_ASPLIT=1", "BT_AMODE=2",
+                                "BT_BVEC=1", "BT_HALF=1" }) {
+            defines.push_back(d);
+        }
+    } else {
+        if (src0->ne[0] % 32 != 0) {
+            defines.push_back("K_TAIL");   // exp685: last K tile guarded (F32 / F16 weights only, see ggml_d3d11_use_tiled_tail)
+        }
+        if (tile_m != 64) {
+            defines.push_back("TILE_M=" + std::to_string(tile_m));
+        }
     }
     if (dst_ld != 0) {
         defines.push_back("DST_S1");
@@ -1900,8 +1917,8 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
     }
 
     // tile sizes must match TILE_M and TILE_N in mul_mat_tiled.hlsl
-    const uint32_t tiles_m  = CEIL_DIV((uint32_t) dst->ne[0], ggml_d3d11_tile_m(src0->type));
-    const uint32_t tiles_n  = CEIL_DIV((uint32_t) dst->ne[1], 32u);
+    const uint32_t tiles_m  = CEIL_DIV((uint32_t) dst->ne[0], tile_m);
+    const uint32_t tiles_n  = CEIL_DIV((uint32_t) dst->ne[1], tile_n);
     const uint32_t batches  = (uint32_t) (dst->ne[2] * dst->ne[3]);
     ggml_d3d11_dispatch(dev, pipeline, params, { b1.va, b0.va, bd.va }, tiles_m * tiles_n * batches);
 }
@@ -3990,9 +4007,8 @@ static void ggml_d3d11_gated_delta_net(d3d11_device_ctx & dev, ggml_tensor * dst
     while (lanes > 1 && ((lanes & (lanes - 1)) != 0 || S_v % (4 * lanes) != 0 || D3D11_WG_SIZE % lanes != 0)) {
         lanes /= 2;
     }
-    if (lanes > 1) {
-        defines.push_back("LANES=" + std::to_string(lanes));
-    }
+    // LANES=1 runs the same code with one thread per row (the old separate one-row path failed 2 S=256 cases, exp1260)
+    defines.push_back("LANES=" + std::to_string(lanes));
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "gated_delta_net", hlsl_gated_delta_net, defines);
 
     const d3d11_binding bq = ggml_d3d11_bind_tensor(q);
