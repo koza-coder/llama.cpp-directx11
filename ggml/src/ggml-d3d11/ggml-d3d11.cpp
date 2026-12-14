@@ -4006,9 +4006,8 @@ static void ggml_d3d11_gated_delta_net(d3d11_device_ctx & dev, ggml_tensor * dst
     while (lanes > 1 && ((lanes & (lanes - 1)) != 0 || S_v % (4 * lanes) != 0 || D3D11_WG_SIZE % lanes != 0)) {
         lanes /= 2;
     }
-    if (lanes > 1) {
-        defines.push_back("LANES=" + std::to_string(lanes));
-    }
+    // LANES=1 runs the same code with one thread per row (the old separate one-row path failed 2 S=256 cases, exp1260)
+    defines.push_back("LANES=" + std::to_string(lanes));
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "gated_delta_net", hlsl_gated_delta_net, defines);
 
     const d3d11_binding bq = ggml_d3d11_bind_tensor(q);
