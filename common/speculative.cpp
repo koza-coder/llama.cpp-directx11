@@ -75,6 +75,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
     {"draft-eagle3",   COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3},
     {"draft-mtp",      COMMON_SPECULATIVE_TYPE_DRAFT_MTP},
+    {"draft-self",     COMMON_SPECULATIVE_TYPE_DRAFT_SELF},
     {"draft-dflash",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
@@ -217,6 +218,16 @@ struct common_speculative_impl {
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 };
+
+// Append an anchor and masked positions; return the first row in the batch.
+static int32_t common_speculative_add_masked_block(common_batch & batch, const common_speculative_draft_params & dp,
+        llama_seq_id seq_id, llama_token mask, int32_t n_tokens, bool logits) {
+    const int32_t begin = batch.size();
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        batch.add(i == 0 ? dp.id_last : mask, dp.pos0 + i, seq_id, logits);
+    }
+    return begin;
+}
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -1979,6 +1990,80 @@ public:
     }
 };
 
+struct common_speculative_impl_draft_self : public common_speculative_impl {
+    llama_context * ctx;
+    const llama_vocab * vocab;
+    common_batch batch;
+    common_prompt_checkpoint checkpoint;
+    std::vector<bool> needs_anchor;
+
+    common_speculative_impl_draft_self(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SELF, n_seq, params.draft.n_max)
+        , ctx(params.draft.ctx_tgt)
+        , needs_anchor(n_seq, false) {
+        if (!ctx || !llama_get_causal_attn(ctx) || !llama_get_memory(ctx) ||
+                llama_vocab_mask(llama_model_get_vocab(llama_get_model(ctx))) == LLAMA_TOKEN_NULL ||
+                n_max < 1 || llama_n_batch(ctx) < 2 || llama_n_ubatch(ctx) < 2) {
+            throw std::runtime_error("draft-self requires a causal target context with memory, a mask token and a positive draft capacity");
+        }
+
+        n_max = std::min(n_max, int32_t(std::min(llama_n_batch(ctx), llama_n_ubatch(ctx))) - 1);
+        vocab = llama_model_get_vocab(llama_get_model(ctx));
+        batch = common_batch(ctx);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens &) override { needs_anchor[seq_id] = true; }
+    bool process(const common_batch &) override { return true; }
+    void accept(llama_seq_id, uint16_t, bool) override {}
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            // Let causal prefill produce the first anchor before masked-block drafting.
+            if (needs_anchor[seq_id]) {
+                needs_anchor[seq_id] = false;
+                continue;
+            }
+            const int count = std::min(n_max, dp.n_max < 0 ? n_max : dp.n_max);
+            // Block-dependent models must see the configured width even when fewer tokens are requested.
+            if (count <= 0 || int(llama_n_ctx_seq(ctx)) - dp.pos0 <= n_max) {
+                continue;
+            }
+
+            // Restore recurrent state before removing the temporary attention KV suffix,
+            // using the same checkpoint mechanism as the caller's verification rollback.
+            checkpoint.update_tgt(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            batch.clear();
+            common_speculative_add_masked_block(batch, dp, seq_id, llama_vocab_mask(vocab), n_max + 1, true);
+
+            llama_set_causal_attn(ctx, false);
+            const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            llama_set_causal_attn(ctx, true);
+            if (ret == 0) {
+                for (int i = 0; i < count; ++i) {
+                    const float * logits = llama_get_logits_ith(ctx, i + 1);
+                    const llama_token token = std::max_element(logits, logits + llama_vocab_n_tokens(vocab)) - logits;
+                    dp.result->push_back(token);
+                    if (dp.result_q) {
+                        dp.result_q->push_back({{token, 0.0f, 1.0f}});
+                    }
+                }
+            }
+            // exp990 test switch: plant a wrong token in each draft to check that verification rejects it
+            if (!checkpoint.load_tgt(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                    !llama_memory_seq_rm(llama_get_memory(ctx), seq_id, dp.pos0, -1)) {
+                GGML_ABORT("failed to restore target state after self-drafting");
+            }
+            if (ret != 0) {
+                SPC_WRN("self-draft decode failed (%d); continuing without a draft\n", ret);
+            }
+        }
+    }
+};
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2995,6 +3080,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:   return "draft-simple";
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:   return "draft-eagle3";
         case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:      return "draft-mtp";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SELF:     return "draft-self";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:   return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
@@ -3083,6 +3169,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
 
     for (const auto type : spec->types) {
         switch (type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SELF:
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
@@ -3396,7 +3483,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3405,6 +3492,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SELF);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -3421,6 +3510,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         switch (config.type) {
             case COMMON_SPECULATIVE_TYPE_NONE:
                 break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SELF: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_self>(config.params, n_seq));
+                break;
+            }
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_simple>(config.params, n_seq));
                 break;
