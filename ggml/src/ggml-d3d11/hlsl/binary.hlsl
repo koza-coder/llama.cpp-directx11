@@ -100,6 +100,14 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (idx >= ne) {
         return;
     }
+#if defined(DST_SRC0_STRIDES)
+    const uint i0 = idx % a_ne0;
+    const uint i1 = idx / a_ne0 % a_ne1;
+    const uint i2 = idx / (a_ne0 * a_ne1) % a_ne2;
+    const uint i3 = idx / (a_ne0 * a_ne1 * a_ne2);
+    STORE(dst, offset_dst + i0 * stride_src0_0 + i1 * stride_src0_1 + i2 * stride_src0_2 + i3 * stride_src0_3, value_at(idx));
+#else
     STORE(dst, offset_dst + idx, value_at(idx));
+#endif
 }
 #endif
