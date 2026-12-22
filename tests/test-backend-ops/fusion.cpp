@@ -2026,9 +2026,12 @@ struct test_ssm_scan_cache_fusion : public test_case {
 // replay: the window columns gathered from the history, the new columns appended and stored back (build_conv_state_replay)
 // else:   the state concatenated with the new columns, the last columns stored back (build_conv_state)
 struct test_ssm_conv_state : public test_case {
-    const int64_t C, Ts, S;
-    const bool    replay;
-    const bool    keep; // replay: store the new columns behind the window, else only the last window
+    const int64_t   C, Ts, S;
+    const bool      replay;
+    const bool      keep; // replay: store the new columns behind the window, else only the last window
+    const ggml_type type; // type of x and the conv (F32 with replay), the state is F32
+    // check only the stored window, which is exact for every type
+    const bool      store_only;
 
     static constexpr int64_t n_conv = 3;
     static constexpr int64_t n_hist = n_conv + 4;
@@ -2044,11 +2047,24 @@ struct test_ssm_conv_state : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(C, Ts, S, replay, keep);
+        std::string s = VARS_TO_STR5(C, Ts, S, replay, keep);
+        if (type != GGML_TYPE_F32) {
+            s += "," + VAR_TO_STR(type);
+        }
+        if (store_only) {
+            s += "," + VAR_TO_STR(store_only);
+        }
+        return s;
     }
 
-    test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true)
-        : C(C), Ts(Ts), S(S), replay(replay), keep(keep) {}
+    double max_nmse_err() override {
+        // the fused kernel rounds the result once, the CPU after each op
+        return type != GGML_TYPE_F32 && !store_only ? 1e-4 : test_case::max_nmse_err();
+    }
+
+    test_ssm_conv_state(int64_t C = 1024, int64_t Ts = 4, int64_t S = 1, bool replay = true, bool keep = true,
+            ggml_type type = GGML_TYPE_F32, bool store_only = false)
+        : C(C), Ts(Ts), S(S), replay(replay), keep(keep), type(type), store_only(store_only) {}
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -2075,7 +2091,7 @@ struct test_ssm_conv_state : public test_case {
 
         // the cells of the ubatch start at cell 1
         ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C*n_cols, S + 2);
-        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, Ts, S);
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, type, C, Ts, S);
         ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv + 1, C);
         ggml_set_name(state, "state");
 
@@ -2097,7 +2113,17 @@ struct test_ssm_conv_state : public test_case {
             st     = ggml_cpy(ctx, tail, hist_dst);
             conv_x = ggml_cont(ctx, ggml_transpose(ctx, cat));
         } else {
-            conv_x = ggml_concat(ctx, ggml_reshape_3d(ctx, rows, n_conv, C, S), ggml_transpose(ctx, x), 0);
+            // the transpose before the cast, in the node order of the CUDA graph_optimize
+            ggml_tensor * xt = ggml_transpose(ctx, x);
+            if (gf) {
+                ggml_build_forward_expand(gf, xt);
+            }
+            // the concat reads the state as the type of x
+            ggml_tensor * win = ggml_reshape_3d(ctx, rows, n_conv, C, S);
+            if (type != GGML_TYPE_F32) {
+                win = ggml_cast(ctx, win, type);
+            }
+            conv_x = ggml_concat(ctx, win, xt, 0);
 
             ggml_tensor * last = ggml_view_3d(ctx, conv_x, n_conv, C, S, conv_x->nb[1], conv_x->nb[2], ggml_row_size(conv_x->type, Ts));
             ggml_tensor * cell = ggml_view_2d(ctx, state, n_conv*C, S, state->nb[1], state->nb[1]);
@@ -2110,7 +2136,9 @@ struct test_ssm_conv_state : public test_case {
 
         ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w));
         ggml_set_name(out, "out");
-        verify.push_back(out);
+        if (!store_only) {
+            verify.push_back(out);
+        }
         return out;
     }
 };
@@ -2574,6 +2602,74 @@ struct test_mul_mat_id_shared : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, 8, skip);
+    }
+};
+
+// MUL_MATs on one src1 as consecutive nodes, which a backend can run as one grouped mat-vec
+struct test_mul_mat_group : public test_case {
+    // weight rows of each MUL_MAT: the odd ones end in a partial block where a block has more than one row
+    static constexpr int64_t rows[] = { 96, 33, 64, 64, 160, 7, 256, 65, 96, 33 };
+
+    const std::vector<ggml_type> types; // weight type of each MUL_MAT
+    const int64_t     k;
+    const int64_t     n;
+    const bool        other_src1; // the last MUL_MAT reads another src1
+    const bool        view_mid;   // the middle MUL_MAT reads a view of a wider weight, so its row stride differs from the others
+    const std::string tail;       // "swiglu": the last two feed a SWIGLU (gate/up fusion), "bias": the last one feeds a bias ADD (bias fusion)
+    std::vector<ggml_tensor *> outs;
+
+    test_mul_mat_group(std::vector<ggml_type> types, int64_t k, int64_t n, bool other_src1 = false, bool view_mid = false, std::string tail = "none")
+        : types(std::move(types)), k(k), n(n), other_src1(other_src1), view_mid(view_mid), tail(std::move(tail)) {
+        GGML_ASSERT(this->types.size() >= 2 && this->types.size() <= std::size(rows));
+        GGML_ASSERT(!view_mid || (this->types.size() >= 3 && !other_src1));
+    }
+
+    std::string vars() override {
+        std::string ts;
+        for (size_t i = 0; i < types.size(); ++i) {
+            ts += (i > 0 ? "," : "") + std::string(ggml_type_name(types[i]));
+        }
+        return "types=[" + ts + "]," + VARS_TO_STR5(k, n, other_src1, view_mid, tail);
+    }
+
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_GROUP"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+
+        const size_t nm = types.size();
+        ggml_tensor * w_view = nullptr;
+        if (view_mid) {
+            ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows[nm/2]);
+            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2], wide->nb[1], 0);
+            // the VIEW node goes first so that the MUL_MATs stay consecutive nodes
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, w_view);
+            }
+        }
+        outs.clear();
+        for (size_t i = 0; i < nm; ++i) {
+            ggml_tensor * src1 = other_src1 && i == nm - 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n) : x;
+            ggml_tensor * w    = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], k, rows[i]);
+            outs.push_back(ggml_mul_mat(ctx, w, src1));
+            // expanded one at a time so that the MUL_MATs are consecutive nodes
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, outs.back());
+            }
+        }
+
+        if (tail == "swiglu") {
+            ggml_tensor * out = ggml_swiglu_split(ctx, outs[nm - 2], outs[nm - 1]);
+            outs.resize(nm - 2);
+            outs.push_back(out);
+        } else if (tail == "bias") {
+            outs.back() = ggml_add(ctx, outs.back(), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows[nm - 1], n));
+        }
+        return outs.back();
     }
 };
 
@@ -4628,6 +4724,46 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n, true));
         }
     }
+
+    // MUL_MATs on one src1: all types that groups take, one and two columns
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+                            GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL,
+                            GGML_TYPE_IQ4_XS }) {
+        for (int64_t n : { 1, 2 }) {
+            test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, type), 1024, n));
+        }
+    }
+    // 2, 6 and 10 MUL_MATs (10 is more than one group takes), 3 to 8 columns (over 4 run alone)
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        for (int nm : { 2, 6, 10 }) {
+            test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(nm, type), 1024, 1));
+        }
+    }
+    for (int64_t n = 3; n <= 8; ++n) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, n));
+    }
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q4_K), 1024, 4));
+    // larger k, kernels depend on the GPU: e.g. a K loop of several iterations, one row per block for Q4_K, two rows per block for Q2_K, a few-row quantized mat-mul instead of the mat-vec at n > 1
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 4096, 1));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q4_K), 4096, 1));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q2_K), 8192, 1));
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }, 2048, 4));
+    // mixed types share the quantized src1, one launch per type; a weight that is a view has a different row stride
+    for (int64_t n : { 1, 2 }) {
+        test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, 1024, n));
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, n, false, true));
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q4_K), 1024, n, false, true));
+    }
+    // no graph_optimize here: an F16 weight in between leaves no group, a last MUL_MAT on another src1 stays out, n > 8 leaves the mat-vec path
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q8_0 }, 1024, 1));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(2, GGML_TYPE_Q8_0), 1024, 1, true));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, 1, true));
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }, 1024, 9));
+    // a gate/up pair (64 rows each) in front of a SWIGLU and a MUL_MAT in front of its bias ADD stay out of the group, only the values are checked
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, 1024, 1,
+        false, false, "swiglu"));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, 1, false, false, "bias"));
+
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
 
     for (int bs : {1, 4, 512}) {
@@ -4944,7 +5080,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 6, 64, 512, 0, n));
     }
 
-    // conv state + store + ssm_conv + silu fusion; with 40 tokens it is not fused
+    // conv state + store + ssm_conv + silu fusion (including multi-tile prompt lengths > 64)
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024,  1, 1, true, keep));
         test_cases.emplace_back(new test_ssm_conv_state(1024,  4, 1, true, keep));
@@ -4953,11 +5089,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_ssm_conv_state(10240, 4, 1, true, true));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 32, 2, true, false));
     test_cases.emplace_back(new test_ssm_conv_state(1024, 40, 1, true, false));
-    for (int64_t Ts : { 1, 2, 8, 32, 40 }) {
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, true, false));
+    for (int64_t Ts : { 1, 2, 8, 32, 40, 130, 512 }) {
         test_cases.emplace_back(new test_ssm_conv_state(1024, Ts, 1, false, false));
     }
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
+    // BF16 x: the state is cast to BF16 before the concat; the stored window is exact, so it is also checked alone
+    test_cases.emplace_back(new test_ssm_conv_state(1024,  2, 2, false, false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_ssm_conv_state(1024,  2, 2, false, false, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, false, false, GGML_TYPE_BF16));
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));
@@ -4970,8 +5111,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  8, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
-    // BF16 q, k, v: the prologue is not fused, the stores are
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, false, false, false, GGML_TYPE_BF16));
 
     // gdn + cache cpy fusion
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   2, 1));
