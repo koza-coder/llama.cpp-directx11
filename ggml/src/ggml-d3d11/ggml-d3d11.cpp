@@ -12,6 +12,10 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
+#define GGML_COMMON_IMPL_CPP
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+
 #include "ggml-d3d11-shaders.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -218,6 +222,7 @@ struct d3d11_device_ctx {
     com_ptr<ID3D11Device>        device;
     com_ptr<ID3D11DeviceContext> ctx;
     com_ptr<ID3D11Buffer>        cbuf;        // kernel parameters, rewritten before every dispatch
+    com_ptr<ID3D11Buffer>        iq_tables[3]; // codebooks of iq1_s, iq2_s, iq3_s for register b1, see ggml_d3d11_iq_table
     com_ptr<ID3D11Query>         done_query;  // event query for submit_and_wait
     // fence + event for submit_and_wait (D3D11.4): the CPU sleeps instead of spinning on done_query.
     // Null when the runtime or driver has no fences, or with GGML_D3D11_SPIN_WAIT.
@@ -1223,6 +1228,43 @@ static d3d11_binding ggml_d3d11_bind_tensor(const ggml_tensor * t) {
     return b;
 }
 
+// The codebook buffer (register b1) of a pipeline, or null. iq1_s, iq2_s and iq3_s compile with the optimizer off (see
+// ggml_d3d11_compile_flags); FXC then fills a static table in every thread (MTT S80: 100 ms instead of a few per mat-vec).
+static ID3D11Buffer * ggml_d3d11_iq_table(d3d11_device_ctx & dev, const std::vector<std::string> & defines) {
+    int t = -1;
+    for (const auto & d : defines) {
+        t = d == "SRC0_IQ1_S" ? 0 : d == "SRC0_IQ2_S" ? 1 : d == "SRC0_IQ3_S" ? 2 : t;
+    }
+    if (t < 0) {
+        return nullptr;
+    }
+    com_ptr<ID3D11Buffer> & buf = dev.iq_tables[t];
+    if (!buf) {
+        std::vector<uint32_t> data(t == 0 ? 1024 : t == 1 ? 2048 : 512);
+        if (t == 0) {
+            // 2 bits per value (value + 1), 16 bits per entry
+            for (size_t i = 0; i < 2048 * 8; i++) {
+                const uint32_t v = (uint32_t) (((const int8_t *) iq1s_grid)[i] + 1);
+                data[i / 16] |= v << (2 * (i % 16));
+            }
+        } else if (t == 1) {
+            for (size_t i = 0; i < 1024; i++) {
+                data[i]        = (uint32_t) iq2s_grid[i];
+                data[i + 1024] = (uint32_t) (iq2s_grid[i] >> 32);
+            }
+        } else {
+            memcpy(data.data(), iq3s_grid, 512 * sizeof(uint32_t));
+        }
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = (UINT) (data.size() * sizeof(uint32_t));
+        bd.Usage     = D3D11_USAGE_IMMUTABLE;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const D3D11_SUBRESOURCE_DATA init = { data.data(), 0, 0 };
+        ggml_d3d11_check(dev.device->CreateBuffer(&bd, &init, buf.put()), "CreateBuffer (iq table)");
+    }
+    return buf.get();
+}
+
 // records one dispatch on the immediate context (params get nwg_x appended)
 static void ggml_d3d11_dispatch(d3d11_device_ctx &                             dev,
                                 d3d11_pipeline &                               pipeline,
@@ -1334,6 +1376,9 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
     ID3D11Buffer * cb = dev.cbuf.get();
     dev.ctx->CSSetShader(pl->cs.get(), nullptr, 0);
     dev.ctx->CSSetConstantBuffers(0, 1, &cb);
+    if (ID3D11Buffer * iq = ggml_d3d11_iq_table(dev, pl->defines)) {
+        dev.ctx->CSSetConstantBuffers(1, 1, &iq);
+    }
     dev.ctx->CSSetUnorderedAccessViews(0, std::min<UINT>(dev.max_uavs, D3D11_MAX_ROOT_UAVS), views, nullptr);
     bool aliased = false;
     for (size_t i = 0; i < n; i++) {

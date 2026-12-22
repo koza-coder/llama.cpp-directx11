@@ -592,8 +592,8 @@ void dot_row(RWByteAddressBuffer wbuf, uint src0_base, uint lane, uint ncols, ui
             uint q, sg;
             LOAD_U32_UNALIGNED(wbuf, base + 2 + 8 * s + 2 * l, q);
             LOAD_U32_UNALIGNED(wbuf, base + 74 + 4 * s + l, sg);
-            const uint g1 = IQ3S_GRID[(q & 0xFFu) | (((qh >> (2u * l)) & 1u) << 8)];
-            const uint g2 = IQ3S_GRID[((q >> 8) & 0xFFu) | (((qh >> (2u * l + 1u)) & 1u) << 8)];
+            const uint g1 = IQ3S_GRID((q & 0xFFu) | (((qh >> (2u * l)) & 1u) << 8));
+            const uint g2 = IQ3S_GRID(((q >> 8) & 0xFFu) | (((qh >> (2u * l + 1u)) & 1u) << 8));
             [unroll] for (uint j = 0; j < 8; j++) {
                 const uint  gv  = j < 4 ? byte_of(g1, j) : byte_of(g2, j - 4);
                 const float sgn = ((sg >> j) & 1u) != 0 ? -1.0f : 1.0f;
@@ -621,7 +621,7 @@ void dot_row(RWByteAddressBuffer wbuf, uint src0_base, uint lane, uint ncols, ui
             const uint  gi = (q & 0xFFu) | (((qh >> (2u * l)) & 3u) << 8);
             const float dl = d * (0.5f + (float) ((sc >> (l < 2 ? 0u : 4u)) & 0xFu)) * 0.25f;
             [unroll] for (uint j = 0; j < 8; j++) {
-                const uint  gv  = j < 4 ? byte_of(IQ2S_GRID_LO[gi], j) : byte_of(IQ2S_GRID_HI[gi], j - 4);
+                const uint  gv  = j < 4 ? byte_of(IQ2S_GRID_LO(gi), j) : byte_of(IQ2S_GRID_HI(gi), j - 4);
                 const float sgn = ((sg >> j) & 1u) != 0 ? -1.0f : 1.0f;
                 ACC(dl * (float) gv * sgn, blk * 256 + s * 32 + l * 8 + j);
             }
@@ -725,7 +725,7 @@ void dot_row(RWByteAddressBuffer wbuf, uint src0_base, uint lane, uint ncols, ui
             LOAD_U32_UNALIGNED(wbuf, base + 2 + 4 * s + l, q);
             const uint gi = (q & 0xFFu) | (((qh >> (3u * l)) & 7u) << 8);
             [unroll] for (uint j = 0; j < 8; j++) {
-                const int gv = (int) ((IQ1S_PACK[gi >> 1] >> ((gi & 1u) * 16u + 2u * j)) & 3u) - 1;
+                const int gv = (int) ((IQ1S_PACK(gi >> 1) >> ((gi & 1u) * 16u + 2u * j)) & 3u) - 1;
                 ACC(dl * ((float) gv + delta), blk * 256 + s * 32 + l * 8 + j);
             }
         }
@@ -866,7 +866,7 @@ void dot_row(RWByteAddressBuffer wbuf, uint src0_base, uint lane, uint ncols, ui
             const float delta = (h & ((l & 1u) == 0 ? 0x08u : 0x80u)) != 0 ? -0.125f : 0.125f;
             const float dl    = l < 2 ? dl1 : dl2;
             [unroll] for (uint j = 0; j < 8; j++) {
-                const int gv = (int) ((IQ1S_PACK[gi >> 1] >> ((gi & 1u) * 16u + 2u * j)) & 3u) - 1;
+                const int gv = (int) ((IQ1S_PACK(gi >> 1) >> ((gi & 1u) * 16u + 2u * j)) & 3u) - 1;
                 ACC(dl * ((float) gv + delta), blk * 256 + s * 32 + l * 8 + j);
             }
         }
