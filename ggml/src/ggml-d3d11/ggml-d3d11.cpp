@@ -1525,6 +1525,11 @@ static void ggml_d3d11_binary_op(d3d11_device_ctx & dev, ggml_tensor * src0, ggm
     if (dst->type == GGML_TYPE_F16 && !words && dev.f16_atomic_unsafe && ggml_d3d11_f16_words(dev)) {
         GGML_ABORT("ggml_d3d11: %s f16 dst would use atomic f16 stores (crash risk on this GPU), offset %u", ggml_op_name(dst->op), bd.elem_offset);
     }
+    // In-place operations on permuted views must write back at the input strides.
+    if (!ggml_is_contiguous(dst)) {
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_are_same_stride(src0, dst));
+        defines.push_back("DST_SRC0_STRIDES");
+    }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "binary", hlsl_binary, defines);
     const size_t        t0 = ggml_type_size(src0->type);
     const size_t        t1 = ggml_type_size(src1->type);
@@ -2760,6 +2765,12 @@ static void ggml_d3d11_pad(d3d11_device_ctx & dev, ggml_tensor * src, ggml_tenso
     }
     d3d11_pipeline & pipeline =
         ggml_d3d11_get_pipeline(dev, circular ? "pad_circular" : "pad", hlsl_pad, defines);
+    // Reduce circular offsets to one period before the shader's unsigned subtraction.
+    auto left_pad = [&](int dim) {
+        const int32_t pad = ggml_get_op_params_i32(dst, 2 * dim);
+        const int64_t size = src->ne[dim];
+        return (uint32_t) (circular && size > 0 ? (pad % size + size) % size : pad);
+    };
     const d3d11_binding bs = ggml_d3d11_bind_tensor(src);
     const d3d11_binding bd = ggml_d3d11_bind_tensor(dst);
     const uint32_t      ne = (uint32_t) ggml_nelements(dst);
@@ -2769,8 +2780,7 @@ static void ggml_d3d11_pad(d3d11_device_ctx & dev, ggml_tensor * src, ggml_tenso
         (uint32_t) (src->nb[2] / 4), (uint32_t) (src->nb[3] / 4),
         (uint32_t) src->ne[0], (uint32_t) src->ne[1], (uint32_t) src->ne[2], (uint32_t) src->ne[3],
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], ne,
-        (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 2),
-        (uint32_t) ggml_get_op_params_i32(dst, 4), (uint32_t) ggml_get_op_params_i32(dst, 6),
+        left_pad(0), left_pad(1), left_pad(2), left_pad(3),
     };
     ggml_d3d11_dispatch(dev, pipeline, params, { bs.va, bd.va }, CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
 }
@@ -5304,7 +5314,8 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
         case GGML_OP_MUL:
         case GGML_OP_DIV:
             return (op->type == GGML_TYPE_F32 || (op->type == GGML_TYPE_F16 && ctx->caps.native_16bit)) &&
-                   src0->type == op->type && src1->type == op->type;
+                   src0->type == op->type && src1->type == op->type &&
+                   (ggml_is_contiguous(op) || (op->type == GGML_TYPE_F32 && ggml_are_same_stride(src0, op)));
         case GGML_OP_SCALE:
             return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32;
         case GGML_OP_SET_ROWS:
