@@ -1876,7 +1876,10 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
     static const char * bt_env = getenv("GGML_D3D11_BIGTILE");
     // exp1491: also on for Intel (0x8086; Iris Xe pp512 +6..+25 %, MUL_MAT 2800/2800, MUL_MAT_ID 1291/1291, exp1487/exp1490)
     const bool bt_on = bt_env ? atoi(bt_env) != 0 : (dev.vendor_id == 0x1ed5 || dev.vendor_id == 0x8086);
-    const bool big = bt_on && dst->ne[1] >= 64 && src0->ne[0] % 32 == 0 &&
+    // the big tile packs src1 to 16-bit floats: not allowed when the graph asks for BF16 or F32 precision (values above 65504)
+    const ggml_prec src1_prec = ggml_prec_get_src(dst, 1);
+    const bool      src1_f32  = src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16;
+    const bool big = bt_on && !src1_f32 && dst->ne[1] >= 64 && src0->ne[0] % 32 == 0 &&
                      (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
                       src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_F16);
     const uint32_t tile_m = big ? 128u : ggml_d3d11_tile_m(src0->type);
