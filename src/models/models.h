@@ -3538,7 +3538,7 @@ struct llama_model_clover_moe : public llama_model_base {
         ggml_tensor * build_norm_gated(ggml_tensor * input, ggml_tensor * weights, ggml_tensor * gate);
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(ggml_tensor * input, int il);
 
-        ggml_tensor * build_clover(llm_graph_input_rs * inp, ggml_tensor * qkv, ggml_tensor * gate, int il);
+        ggml_tensor * build_clover(llm_graph_input_rs * inp, ggml_tensor * qkv, int il);
         ggml_tensor * build_clover_coreset(ggml_tensor * logits);
         ggml_tensor * build_clover_l2_norm(ggml_tensor * cur, bool round);
         ggml_tensor * build_clover_top_k(ggml_tensor * logits, int64_t k);

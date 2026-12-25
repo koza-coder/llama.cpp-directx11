@@ -179,7 +179,6 @@ ggml_tensor * llama_model_clover_moe::graph::build_clover_l2_norm(ggml_tensor * 
 ggml_tensor * llama_model_clover_moe::graph::build_clover(
         llm_graph_input_rs * inp,
                ggml_tensor * qkv,
-               ggml_tensor * gate,
                        int   il) {
     // One sequence gives the largest inactive block score matrix for the same token count.
     const int64_t nseq     = cparams.causal_attn ? 1 : ubatch.n_seqs;
@@ -230,9 +229,8 @@ ggml_tensor * llama_model_clover_moe::graph::build_clover(
     local_weights = build_bf16_round(ggml_cont(ctx0, local_weights));
     auto * local          = ggml_mul_mat(ctx0, ggml_cast(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, v)), GGML_TYPE_BF16), local_weights);
     auto * history_weight = ggml_view_4d(ctx0, probs, 1, width, nv, nseq, probs->nb[1], probs->nb[2], probs->nb[3], width * probs->nb[0]);
-    auto * decay          = ggml_cont(ctx0, ggml_permute(ctx0, ggml_reshape_4d(ctx0, gate, 1, nv, width, nseq), 0, 2, 1, 3));
-    decay = ggml_scale(ctx0, ggml_exp(ctx0, decay), 1.0f / std::sqrt(float(dk)));
-    remembered = ggml_mul(ctx0, remembered, ggml_mul(ctx0, decay, history_weight));
+    // the recurrent readout is not decayed by the gate (Diffuspace/Clover-35B-A3B-Preview 33f0a627e)
+    remembered = ggml_scale(ctx0, ggml_mul(ctx0, remembered, history_weight), 1.0f / std::sqrt(float(dk)));
     auto * output = build_bf16_round(ggml_add(ctx0, remembered, local));
     output = ggml_cont(ctx0, ggml_permute(ctx0, output, 0, 2, 1, 3));
     cb(output, "clover", il);
@@ -632,7 +630,7 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
                    "draft-self needs the official Diffuspace GGUF");
     }
     const int n_branches = has_bd ? 3 : 2;
-    ggml_tensor * branches[] = { decode, prompt, has_bd ? build_clover(inp, qkv_mixed, gate, il) : nullptr };
+    ggml_tensor * branches[] = { decode, prompt, has_bd ? build_clover(inp, qkv_mixed, il) : nullptr };
     // The state helpers mark their own nodes for compute; leave the inactive branch for allocation only.
     const int inactive_begin = cparams.causal_attn ? block_begin : causal_begin;
     const int inactive_end   = cparams.causal_attn ? ggml_graph_n_nodes(gf) : block_begin;
