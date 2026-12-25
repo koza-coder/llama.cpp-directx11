@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -57,6 +58,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -299,8 +301,6 @@ public:
 
     const llama_memt * memt;
 };
-// max number of spans pooled in one ubatch
-#define LLAMA_MAX_POOL_SPANS 64
 
 // max number of spans (questions and options) read by a decision head in one ubatch
 // the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
