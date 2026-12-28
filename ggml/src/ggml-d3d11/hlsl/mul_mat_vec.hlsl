@@ -15,6 +15,11 @@
 #define MAX_COLS 4
 
 #define ROWS (WG_SIZE / TPR)
+#if defined(SPLIT_S)
+#define ROW_SPAN (16 * SPLIT_M)   // exp1536
+#else
+#define ROW_SPAN ROWS
+#endif
 
 #define src1    UAV_SLOT(0)
 #define src0_0  UAV_SLOT(1)
@@ -79,7 +84,9 @@ cbuffer Params : register(b0) {
     uint nwg_x;
 };
 
-#if TPR > 1
+#if defined(SPLIT_S)
+groupshared float split_part[SPLIT_M * WG_SIZE];
+#elif TPR > 1
 groupshared float partial[MAX_COLS][WG_SIZE];
 #endif
 
@@ -118,6 +125,98 @@ float load_src1(uint i) {
 
 #include "dequant_row.hlsli"
 
+#if defined(SPLIT_S)
+// exp1536, exp1537: one column. 128 threads cover 256 columns of 16 rows (8 threads per row, 32 weights each), the SPLIT_S groups of 128 threads
+// take every SPLIT_S-th piece of 256 columns. A thread does SPLIT_M rows with the same 32 src1 values. The bits of the weights are masked but not
+// shifted (shifts are slow on the MTT S80): one sum per byte position, scaled once at the end.
+static const uint4  SPLIT_B  = uint4(1u, 0x100u, 0x10000u, 0x1000000u);
+static const float4 SPLIT_P0 = float4(1.0f, 1.0f / 256.0f, 1.0f / 65536.0f, 1.0f / 16777216.0f);
+// sum of the masked bits (mask = same bits in all 4 bytes) of 16 bytes times 16 values, one sum per byte position
+float4 split_sum(uint4 q, uint mask, float4 y[4]) {
+    const uint4 m = SPLIT_B * mask;
+    return (float4) (q.xxxx & m) * y[0] + (float4) (q.yyyy & m) * y[1] + (float4) (q.zzzz & m) * y[2] + (float4) (q.wwww & m) * y[3];
+}
+void split_dot(RWByteAddressBuffer src0, uint row_base[SPLIT_M], uint wv, uint pc, uint y_base, inout float acc[SPLIT_M]) {
+    uint r, j;
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    const uint  pp = pc / 2, bs = 16 * (pp & 1u);
+    const bool  hi = pp >= 2;
+    const uint  m6 = hi ? 0xC0u : 0x3Fu, m4 = hi ? 0xFu : 0u;
+    const float f6 = hi ? 0.25f : 1.0f;
+    const uint  o0 = 64 * pp + 16 * (pc % 2), o1 = o0 + 32;          // the first of the two groups of 16 values
+#elif defined(SRC0_Q6_K)
+    const uint  h16 = pc & 1u, pl = (pc >> 1) & 1u, hf = pc >> 2;    // 16 of the 32 l, ql plane, half of the block
+    const uint  o0 = 128 * hf + 32 * pl + 16 * h16, o1 = o0 + 64;
+#else
+    const uint  o0 = 32 * pc, o1 = o0 + 16;
+#endif
+    for (uint u = wv * 8 + pc; u < k / 32; u += 8 * SPLIT_S) {
+        const uint blk = u / 8, y0 = (y_base + blk * 256 + o0) * 4, y1 = (y_base + blk * 256 + o1) * 4;
+        float4 ya[4], yc[4];
+        float  sy0 = 0.0f, sy1 = 0.0f;
+        [unroll] for (j = 0; j < 4; j++) {
+            ya[j] = asfloat(src1.Load4(y0 + 16 * j));
+            yc[j] = asfloat(src1.Load4(y1 + 16 * j));
+            sy0 += dot(ya[j], 1.0f);
+            sy1 += dot(yc[j], 1.0f);
+        }
+        [unroll] for (r = 0; r < SPLIT_M; r++) {
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+#if defined(SRC0_Q4_K)
+            const uint  base = (row_base[r] + blk) * 144;
+            const uint4 hd = src0.Load4(base), q = src0.Load4(base + 16 + 16 * pc);
+#else
+            const uint  base = (row_base[r] + blk) * 176;
+            const uint4 hd = src0.Load4(base), q = src0.Load4(base + 48 + 16 * pc), h = src0.Load4(base + 16 + 16 * (pc % 2));
+#endif
+            // the 6-bit scales and mins of the two sub-blocks 2 * pp and 2 * pp + 1
+            const uint  hy = hd.y >> bs, hz = hd.z >> bs, hw = hd.w >> bs;
+            const float sc0 = (float) (hy & m6) * f6 + (float) (hw & m4);
+            const float sc1 = ((float) (hy & (m6 << 8)) * f6 + (float) (hw & (m4 << 8))) / 256.0f;
+            const float mn0 = (float) (hz & m6) * f6 + (float) (hw & (m4 << 4)) / 16.0f;
+            const float mn1 = ((float) (hz & (m6 << 8)) * f6 + (float) (hw & (m4 << 12)) / 16.0f) / 256.0f;
+            float q0 = dot(split_sum(q, 0x0Fu, ya), SPLIT_P0), q1 = dot(split_sum(q, 0xF0u, yc), SPLIT_P0) / 16.0f;
+#if defined(SRC0_Q5_K)
+            // fifth bit: bit 2 * pp (2 * pp + 1) of the qh bytes, worth 16
+            q0 += dot(split_sum(h, 1u << (2 * pp), ya), SPLIT_P0) * (16.0f / (float) (1u << (2 * pp)));
+            q1 += dot(split_sum(h, 2u << (2 * pp), yc), SPLIT_P0) * (8.0f / (float) (1u << (2 * pp)));
+#endif
+            acc[r] += f16tof32(hd.x & 0xFFFFu) * (sc0 * q0 + sc1 * q1) - f16tof32(hd.x >> 16) * (mn0 * sy0 + mn1 * sy1);
+#elif defined(SRC0_Q6_K)
+            const uint  base = (row_base[r] + blk) * 210;
+            const bool  ph = (base & 2u) != 0;   // blocks start on 2 bytes; all windows share the phase
+            const uint  aq = (base + 64 * hf + 32 * pl + 16 * h16) & ~3u, ah = (base + 128 + 32 * hf + 16 * h16) & ~3u;
+            uint4 q = src0.Load4(aq), h = src0.Load4(ah);
+            const uint q4 = src0.Load(aq + 16), h4 = src0.Load(ah + 16);
+            const uint3 ws = src0.Load3((base + 192 + 8 * hf) & ~3u);
+            uint s0 = ws.x, s1 = ws.y;
+            if (ph) {
+                q  = (q >> 16) | (uint4(q.yzw, q4) << 16);
+                h  = (h >> 16) | (uint4(h.yzw, h4) << 16);
+                s0 = (ws.x >> 16) | (ws.y << 16);
+                s1 = (ws.y >> 16) | (ws.z << 16);
+            }
+            uint dbits;
+            LOAD_U16_UNALIGNED(src0, base + 208, dbits);
+            // 4 bits from ql, 2 more (worth 16 and 32) from qh, minus 32
+            const float fh = 16.0f / (float) (1u << (2 * pl));
+            const float q0 = dot(split_sum(q, 0x0Fu, ya), SPLIT_P0) + dot(split_sum(h, 3u << (2 * pl), ya), SPLIT_P0) * fh - 32.0f * sy0;
+            const float q1 = (dot(split_sum(q, 0xF0u, yc), SPLIT_P0) + dot(split_sum(h, 0x30u << (2 * pl), yc), SPLIT_P0) * fh) / 16.0f - 32.0f * sy1;
+            const uint  is = 2 * pl + h16;
+            acc[r] += f16tof32(dbits) * ((float) sbyte_of(s0, is) * q0 + (float) sbyte_of(s1, is) * q1);
+#else   // Q4_0
+            const uint  base = (row_base[r] + u) * 18, a0 = base & ~3u;
+            const uint4 w = src0.Load4(a0), n = uint4(w.yzw, src0.Load(a0 + 16));
+            const bool  odd = (base & 2u) != 0;
+            const uint4 q = odd ? n : ((w >> 16) | (n << 16));
+            const float d = f16tof32(odd ? (w.x >> 16) : (w.x & 0xFFFFu));
+            acc[r] += d * (dot(split_sum(q, 0x0Fu, ya), SPLIT_P0) + dot(split_sum(q, 0xF0u, yc), SPLIT_P0) / 16.0f - 8.0f * (sy0 + sy1));
+#endif
+        }
+    }
+}
+#endif
+
 [numthreads(WG_SIZE, 1, 1)]
 void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     const uint tid       = gtid.x;
@@ -141,8 +240,12 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     if (mat == 2) SELECT_MAT(2);
 #endif
 
-    const uint row_groups = (mrows + ROWS - 1) / ROWS;
-    const uint row        = (wg_local % row_groups) * ROWS + tid / TPR;
+    const uint row_groups = (mrows + ROW_SPAN - 1) / ROW_SPAN;
+#if defined(SPLIT_S)
+    const uint row        = (wg_local % row_groups) * ROW_SPAN + (tid % 128) / 8;   // the next rows of this thread: + 16 each
+#else
+    const uint row        = (wg_local % row_groups) * ROW_SPAN + tid / TPR;
+#endif
 #if defined(MMID)
     // one (id slot, token) pair per group of row groups; the id picks the expert matrix
     // the 2D fold rounds the group count up; the extra groups have no token. Keep them in range and drop
@@ -192,6 +295,74 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     GroupMemoryBarrierWithGroupSync();
 #endif
 #endif
+#if defined(SPLIT_S)
+    const uint wv = tid / 128, pc = tid % 8;
+    uint  row_base[SPLIT_M], r, o;
+    float acc[SPLIT_M];
+    [unroll] for (r = 0; r < SPLIT_M; r++) {
+        acc[r]      = 0.0f;
+        row_base[r] = src0_base + (min(row + 16 * r, mrows - 1) - row) * s01;   // rows past the end repeat the last one and are not stored
+    }
+    if (mat == 0) {
+        split_dot(src0_0, row_base, wv, pc, src1_base[0], acc);
+    }
+#if N_MATS >= 2
+    else if (mat == 1) {
+        split_dot(src0_1, row_base, wv, pc, src1_base[0], acc);
+    }
+#endif
+#if N_MATS >= 3
+    else {
+        split_dot(src0_2, row_base, wv, pc, src1_base[0], acc);
+    }
+#endif
+    // sum of the 8 threads of a row, then of the SPLIT_S groups
+    [unroll] for (r = 0; r < SPLIT_M; r++) { split_part[r * WG_SIZE + tid] = acc[r]; }
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (o = 4; o > 0; o /= 2) {
+        if (pc < o) {
+            [unroll] for (r = 0; r < SPLIT_M; r++) { split_part[r * WG_SIZE + tid] += split_part[r * WG_SIZE + tid + o]; }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+#if SPLIT_S > 1
+    [unroll] for (o = SPLIT_S / 2; o > 0; o /= 2) {
+        if (pc == 0 && wv < o) {
+            [unroll] for (r = 0; r < SPLIT_M; r++) { split_part[r * WG_SIZE + tid] += split_part[r * WG_SIZE + tid + 128 * o]; }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
+    if (tid < 128 && pc == 0) {
+        const uint dst_base = o_dst + dst3_idx * (mrows * n * batches2) + dst2_idx * (mrows * n) + col0 * mrows;
+        [unroll] for (r = 0; r < SPLIT_M; r++) {
+            const uint rw = row + 16 * r;
+            if (rw < mrows) {
+                float v = split_part[r * WG_SIZE + tid];
+#if defined(FUSE_ADD)
+                if (add_flag != 0) {
+                    const uint add_idx = o_add + rw + (col0 % add_ne1) * add_s1 + (dst2_idx % add_ne2) * add_s2 + (dst3_idx % add_ne3) * add_s3;
+                    if (mat == 0) { v += LOAD_F32(add_0, add_idx); }
+#if N_MATS >= 2
+                    else if (mat == 1) { v += LOAD_F32(add_1, add_idx); }
+#endif
+#if N_MATS >= 3
+                    else { v += LOAD_F32(add_2, add_idx); }
+#endif
+                }
+#endif
+                if (mat == 0) { STORE_F32(dst_0, dst_base + rw, v); }
+#if N_MATS >= 2
+                else if (mat == 1) { STORE_F32(dst_1, dst_base + rw, v); }
+#endif
+#if N_MATS >= 3
+                else { STORE_F32(dst_2, dst_base + rw, v); }
+#endif
+            }
+        }
+    }
+}
+#else   // SPLIT_S: the kernel above ends here
     float acc[MAX_COLS] = { 0, 0, 0, 0 };
 
     if (row < mrows) {
@@ -277,3 +448,4 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     }
 }
 #endif
+#endif   // SPLIT_S
