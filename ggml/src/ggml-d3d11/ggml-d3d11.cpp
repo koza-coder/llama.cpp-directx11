@@ -12,6 +12,10 @@
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
+#define GGML_COMMON_IMPL_CPP
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+
 #include "ggml-d3d11-shaders.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -85,6 +89,9 @@ static uint32_t ggml_d3d11_tile_m(ggml_type t) {
 // a buffer with raw views holds at most 2^27 32-bit elements (512 MiB): CreateUnorderedAccessView fails with
 // E_INVALIDARG on any view of a larger buffer (gemma-4 per-layer token embedding, 536871168 bytes)
 #define D3D11_MAX_BUFFER_BYTES      ((4ull << D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) - 256)
+// the largest tensor: its buffer gets one binding alignment of slack. A buffer of exactly 512 MiB (2^27 words) can be created,
+// but the runtime then refuses every view of it (exp1550: it counts the words modulo 2^27)
+#define D3D11_MAX_TENSOR_BYTES      (D3D11_MAX_BUFFER_BYTES - 256)
 #define D3D11_DEFAULT_SUBMIT_BATCH  64    // dispatches per command list (GGML_D3D11_SUBMIT_BATCH)
 
 #define CEIL_DIV(M, N) (((M) + (N) - 1) / (N))
@@ -218,6 +225,7 @@ struct d3d11_device_ctx {
     com_ptr<ID3D11Device>        device;
     com_ptr<ID3D11DeviceContext> ctx;
     com_ptr<ID3D11Buffer>        cbuf;        // kernel parameters, rewritten before every dispatch
+    com_ptr<ID3D11Buffer>        iq_tables[3]; // codebooks of iq1_s, iq2_s, iq3_s for register b1, see ggml_d3d11_iq_table
     com_ptr<ID3D11Query>         done_query;  // event query for submit_and_wait
     // fence + event for submit_and_wait (D3D11.4): the CPU sleeps instead of spinning on done_query.
     // Null when the runtime or driver has no fences, or with GGML_D3D11_SPIN_WAIT.
@@ -358,7 +366,7 @@ static com_ptr<d3d11_res> ggml_d3d11_create_buffer(d3d11_device_ctx & dev, size_
     GGML_UNUSED(heap_type);
     GGML_UNUSED(name);
     size = (size + 255) & ~(size_t) 255;
-    if (size > D3D11_MAX_BUFFER_BYTES + 256) {
+    if (size > D3D11_MAX_BUFFER_BYTES) {
         GGML_LOG_ERROR("ggml_d3d11: buffer of %zu bytes is over the D3D11 raw view limit of 512 MiB\n", size);
         return {};
     }
@@ -1140,7 +1148,7 @@ static bool ggml_d3d11_is_d3d11_buffer(const ggml_tensor * t);
 static bool ggml_d3d11_seg_weight(const ggml_tensor * t) {
     return t != nullptr && t->view_src == nullptr && t->ne[2] == 1 && t->ne[3] == 1 && t->nb[0] == ggml_type_size(t->type) &&
            t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[1] <= (4ull << 20) &&
-           ggml_nbytes(t) > D3D11_MAX_BUFFER_BYTES + 256 && ggml_nbytes(t) <= D3D11_SEG_MAX_BYTES;
+           ggml_nbytes(t) > D3D11_MAX_TENSOR_BYTES && ggml_nbytes(t) <= D3D11_SEG_MAX_BYTES;
 }
 
 static const ggml_backend_d3d11_buffer_context * ggml_d3d11_seg_ctx(const ggml_tensor * t) {
@@ -1221,6 +1229,43 @@ static d3d11_binding ggml_d3d11_bind_tensor(const ggml_tensor * t) {
         }
     }
     return b;
+}
+
+// The codebook buffer (register b1) of a pipeline, or null. iq1_s, iq2_s and iq3_s compile with the optimizer off (see
+// ggml_d3d11_compile_flags); FXC then fills a static table in every thread (MTT S80: 100 ms instead of a few per mat-vec).
+static ID3D11Buffer * ggml_d3d11_iq_table(d3d11_device_ctx & dev, const std::vector<std::string> & defines) {
+    int t = -1;
+    for (const auto & d : defines) {
+        t = d == "SRC0_IQ1_S" ? 0 : d == "SRC0_IQ2_S" ? 1 : d == "SRC0_IQ3_S" ? 2 : t;
+    }
+    if (t < 0) {
+        return nullptr;
+    }
+    com_ptr<ID3D11Buffer> & buf = dev.iq_tables[t];
+    if (!buf) {
+        std::vector<uint32_t> data(t == 0 ? 1024 : t == 1 ? 2048 : 512);
+        if (t == 0) {
+            // 2 bits per value (value + 1), 16 bits per entry
+            for (size_t i = 0; i < 2048 * 8; i++) {
+                const uint32_t v = (uint32_t) (((const int8_t *) iq1s_grid)[i] + 1);
+                data[i / 16] |= v << (2 * (i % 16));
+            }
+        } else if (t == 1) {
+            for (size_t i = 0; i < 1024; i++) {
+                data[i]        = (uint32_t) iq2s_grid[i];
+                data[i + 1024] = (uint32_t) (iq2s_grid[i] >> 32);
+            }
+        } else {
+            memcpy(data.data(), iq3s_grid, 512 * sizeof(uint32_t));
+        }
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = (UINT) (data.size() * sizeof(uint32_t));
+        bd.Usage     = D3D11_USAGE_IMMUTABLE;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        const D3D11_SUBRESOURCE_DATA init = { data.data(), 0, 0 };
+        ggml_d3d11_check(dev.device->CreateBuffer(&bd, &init, buf.put()), "CreateBuffer (iq table)");
+    }
+    return buf.get();
 }
 
 // records one dispatch on the immediate context (params get nwg_x appended)
@@ -1334,6 +1379,9 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
     ID3D11Buffer * cb = dev.cbuf.get();
     dev.ctx->CSSetShader(pl->cs.get(), nullptr, 0);
     dev.ctx->CSSetConstantBuffers(0, 1, &cb);
+    if (ID3D11Buffer * iq = ggml_d3d11_iq_table(dev, pl->defines)) {
+        dev.ctx->CSSetConstantBuffers(1, 1, &iq);
+    }
     dev.ctx->CSSetUnorderedAccessViews(0, std::min<UINT>(dev.max_uavs, D3D11_MAX_ROOT_UAVS), views, nullptr);
     bool aliased = false;
     for (size_t i = 0; i < n; i++) {
@@ -2055,8 +2103,26 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
     if (src1->type == GGML_TYPE_F16) {
         defines.push_back("SRC1_F16");
     }
+    // exp1548 (DX12 exp1536): the MTT S80 is busy only from ~50000 threads on, whole-number operations and shifts are slow there.
+    // Kernel with the blocks of a row split over SPLIT_S groups of 128 threads and SPLIT_M rows per thread that share the src1 values.
+    // GGML_D3D11_MV_SPLIT=0 turns it off, 2 turns it on for every GPU
+    static const int split_env = [] { const char * e = getenv("GGML_D3D11_MV_SPLIT"); return e ? atoi(e) : 1; }();
+    const bool split = (split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) && one_col && !multi_col && src1->type == GGML_TYPE_F32 &&
+                       (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    uint32_t split_m = 0;
+    if (split) {
+        uint64_t rows = 0;
+        for (const auto & m : mats) {
+            rows += (uint64_t) m.dst->ne[0];
+        }
+        split_m = rows <= 2048 ? 1u : 2u;
+        const uint32_t split_s = rows <= 2048 ? 4u : 2u;
+        defines.push_back("SPLIT_S=" + std::to_string(split_s));
+        defines.push_back("SPLIT_M=" + std::to_string(split_m));
+        defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
+    }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
-    const uint32_t rows_per_wg = D3D11_WG_SIZE / tpr;
+    const uint32_t rows_per_wg = split ? 16u * split_m : D3D11_WG_SIZE / tpr;
 
     const d3d11_binding b1 = ggml_d3d11_bind_tensor(src1);
     const size_t        t0 = ggml_type_size(src0->type);   // block size in bytes for quant types
@@ -5818,22 +5884,22 @@ static bool ggml_backend_d3d11_device_supports_op(ggml_backend_dev_t dev, const 
     const int64_t fa_amd_max_dv = fa_amd_env == 0 ? 191 : fa_amd_env == 2 ? 256 : INT64_MAX;
     const bool amd_fa = ctx->vendor_id == 0x1002 && op->op == GGML_OP_FLASH_ATTN_EXT && op->src[2]->ne[0] > fa_amd_max_dv;
     // a tensor over the raw view limit cannot be bound; the model loader then keeps such a weight in host memory
-    // exp392 (exp389 + sources): a tensor of exactly 512 MiB (= D3D11_MAX_BUFFER_BYTES + 256) is accepted as dst AND as source.
-    // exp389 (RX, gemma-4-E2B Q4_0, placecap run): the output weight copy moved to the GPU (gpu 1434.77 MiB = DX12) but CPU compute
-    // stayed 529.03 MiB, splits 3, tg32 70.89 vs DX12 83.89 t/s: the 512 MiB logits tensor is the SOURCE of the next ops
-    // (final logit softcap: scale, tanh, scale) and was refused here by the old source limit. create_buffer allows MAX+256.
-    bool too_big = ggml_nbytes(op) > D3D11_MAX_BUFFER_BYTES + 256 && !(op->op == GGML_OP_NONE && ggml_d3d11_seg_weight(op) && (op->data == nullptr || ggml_d3d11_seg_ctx(op) != nullptr));   // exp399/403: a segmented weight leaf, or an unplaced one (the no_alloc fit pass of llama-completion)
+    // The loader's probe of a weight (zero-size buffer) uses 512 columns, so the result of an output layer with 262144 tokens or more
+    // is over the limit there. The weight belongs on the GPU all the same (exp389: 11 -> 71 t/s): generation asks for a few rows only.
+    // A graph that really holds such a result (the reserve pass at -ub 512) runs these nodes on the CPU.
+    const bool probe = op->op == GGML_OP_MUL_MAT && op->src[0]->buffer != nullptr && op->src[0]->buffer->size == 0;
+    bool too_big = !probe && ggml_nbytes(op) > D3D11_MAX_TENSOR_BYTES && !(op->op == GGML_OP_NONE && ggml_d3d11_seg_weight(op) && (op->data == nullptr || ggml_d3d11_seg_ctx(op) != nullptr));   // exp399/403: a segmented weight leaf, or an unplaced one (the no_alloc fit pass of llama-completion)
     const bool seg_mm = ggml_d3d11_seg_mul_mat_ok(op);   // exp396: src0 of this MUL_MAT may be held in segments
     for (int i = 0; i < GGML_MAX_SRC && op->src[i]; i++) {
         if (i == 0 && seg_mm) {
             continue;
         }
         const ggml_tensor * t = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
-        too_big = too_big || ggml_nbytes(t) > D3D11_MAX_BUFFER_BYTES + 256;
+        too_big = too_big || ggml_nbytes(t) > D3D11_MAX_TENSOR_BYTES;
     }
     // a device with a smaller single-buffer limit (Zhaoxin, exp1465): no tensor over it, segmented or not
     if (ctx->max_buffer < D3D11_MAX_BUFFER_BYTES + 256) {
-        too_big = too_big || ggml_nbytes(op) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer;
+        too_big = too_big || (!probe && ggml_nbytes(op) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer);
         for (int i = 0; i < GGML_MAX_SRC && op->src[i]; i++) {
             const ggml_tensor * t = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
             too_big = too_big || ggml_nbytes(t) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer;
