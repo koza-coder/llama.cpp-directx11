@@ -89,6 +89,9 @@ static uint32_t ggml_d3d11_tile_m(ggml_type t) {
 // a buffer with raw views holds at most 2^27 32-bit elements (512 MiB): CreateUnorderedAccessView fails with
 // E_INVALIDARG on any view of a larger buffer (gemma-4 per-layer token embedding, 536871168 bytes)
 #define D3D11_MAX_BUFFER_BYTES      ((4ull << D3D11_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) - 256)
+// the largest tensor: its buffer gets one binding alignment of slack. A buffer of exactly 512 MiB (2^27 words) can be created,
+// but the runtime then refuses every view of it (exp1550: it counts the words modulo 2^27)
+#define D3D11_MAX_TENSOR_BYTES      (D3D11_MAX_BUFFER_BYTES - 256)
 #define D3D11_DEFAULT_SUBMIT_BATCH  64    // dispatches per command list (GGML_D3D11_SUBMIT_BATCH)
 
 #define CEIL_DIV(M, N) (((M) + (N) - 1) / (N))
@@ -363,7 +366,7 @@ static com_ptr<d3d11_res> ggml_d3d11_create_buffer(d3d11_device_ctx & dev, size_
     GGML_UNUSED(heap_type);
     GGML_UNUSED(name);
     size = (size + 255) & ~(size_t) 255;
-    if (size > D3D11_MAX_BUFFER_BYTES + 256) {
+    if (size > D3D11_MAX_BUFFER_BYTES) {
         GGML_LOG_ERROR("ggml_d3d11: buffer of %zu bytes is over the D3D11 raw view limit of 512 MiB\n", size);
         return {};
     }
@@ -1145,7 +1148,7 @@ static bool ggml_d3d11_is_d3d11_buffer(const ggml_tensor * t);
 static bool ggml_d3d11_seg_weight(const ggml_tensor * t) {
     return t != nullptr && t->view_src == nullptr && t->ne[2] == 1 && t->ne[3] == 1 && t->nb[0] == ggml_type_size(t->type) &&
            t->nb[1] == ggml_row_size(t->type, t->ne[0]) && t->nb[1] <= (4ull << 20) &&
-           ggml_nbytes(t) > D3D11_MAX_BUFFER_BYTES + 256 && ggml_nbytes(t) <= D3D11_SEG_MAX_BYTES;
+           ggml_nbytes(t) > D3D11_MAX_TENSOR_BYTES && ggml_nbytes(t) <= D3D11_SEG_MAX_BYTES;
 }
 
 static const ggml_backend_d3d11_buffer_context * ggml_d3d11_seg_ctx(const ggml_tensor * t) {
@@ -5881,22 +5884,22 @@ static bool ggml_backend_d3d11_device_supports_op(ggml_backend_dev_t dev, const 
     const int64_t fa_amd_max_dv = fa_amd_env == 0 ? 191 : fa_amd_env == 2 ? 256 : INT64_MAX;
     const bool amd_fa = ctx->vendor_id == 0x1002 && op->op == GGML_OP_FLASH_ATTN_EXT && op->src[2]->ne[0] > fa_amd_max_dv;
     // a tensor over the raw view limit cannot be bound; the model loader then keeps such a weight in host memory
-    // exp392 (exp389 + sources): a tensor of exactly 512 MiB (= D3D11_MAX_BUFFER_BYTES + 256) is accepted as dst AND as source.
-    // exp389 (RX, gemma-4-E2B Q4_0, placecap run): the output weight copy moved to the GPU (gpu 1434.77 MiB = DX12) but CPU compute
-    // stayed 529.03 MiB, splits 3, tg32 70.89 vs DX12 83.89 t/s: the 512 MiB logits tensor is the SOURCE of the next ops
-    // (final logit softcap: scale, tanh, scale) and was refused here by the old source limit. create_buffer allows MAX+256.
-    bool too_big = ggml_nbytes(op) > D3D11_MAX_BUFFER_BYTES + 256 && !(op->op == GGML_OP_NONE && ggml_d3d11_seg_weight(op) && (op->data == nullptr || ggml_d3d11_seg_ctx(op) != nullptr));   // exp399/403: a segmented weight leaf, or an unplaced one (the no_alloc fit pass of llama-completion)
+    // The loader's probe of a weight (zero-size buffer) uses 512 columns, so the result of an output layer with 262144 tokens or more
+    // is over the limit there. The weight belongs on the GPU all the same (exp389: 11 -> 71 t/s): generation asks for a few rows only.
+    // A graph that really holds such a result (the reserve pass at -ub 512) runs these nodes on the CPU.
+    const bool probe = op->op == GGML_OP_MUL_MAT && op->src[0]->buffer != nullptr && op->src[0]->buffer->size == 0;
+    bool too_big = !probe && ggml_nbytes(op) > D3D11_MAX_TENSOR_BYTES && !(op->op == GGML_OP_NONE && ggml_d3d11_seg_weight(op) && (op->data == nullptr || ggml_d3d11_seg_ctx(op) != nullptr));   // exp399/403: a segmented weight leaf, or an unplaced one (the no_alloc fit pass of llama-completion)
     const bool seg_mm = ggml_d3d11_seg_mul_mat_ok(op);   // exp396: src0 of this MUL_MAT may be held in segments
     for (int i = 0; i < GGML_MAX_SRC && op->src[i]; i++) {
         if (i == 0 && seg_mm) {
             continue;
         }
         const ggml_tensor * t = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
-        too_big = too_big || ggml_nbytes(t) > D3D11_MAX_BUFFER_BYTES + 256;
+        too_big = too_big || ggml_nbytes(t) > D3D11_MAX_TENSOR_BYTES;
     }
     // a device with a smaller single-buffer limit (Zhaoxin, exp1465): no tensor over it, segmented or not
     if (ctx->max_buffer < D3D11_MAX_BUFFER_BYTES + 256) {
-        too_big = too_big || ggml_nbytes(op) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer;
+        too_big = too_big || (!probe && ggml_nbytes(op) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer);
         for (int i = 0; i < GGML_MAX_SRC && op->src[i]; i++) {
             const ggml_tensor * t = op->src[i]->view_src ? op->src[i]->view_src : op->src[i];
             too_big = too_big || ggml_nbytes(t) + 2 * D3D11_BINDING_ALIGNMENT > ctx->max_buffer;
