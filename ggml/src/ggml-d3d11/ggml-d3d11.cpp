@@ -2055,8 +2055,26 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
     if (src1->type == GGML_TYPE_F16) {
         defines.push_back("SRC1_F16");
     }
+    // exp1548 (DX12 exp1536): the MTT S80 is busy only from ~50000 threads on, whole-number operations and shifts are slow there.
+    // Kernel with the blocks of a row split over SPLIT_S groups of 128 threads and SPLIT_M rows per thread that share the src1 values.
+    // GGML_D3D11_MV_SPLIT=0 turns it off, 2 turns it on for every GPU
+    static const int split_env = [] { const char * e = getenv("GGML_D3D11_MV_SPLIT"); return e ? atoi(e) : 1; }();
+    const bool split = (split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) && one_col && !multi_col && src1->type == GGML_TYPE_F32 &&
+                       (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    uint32_t split_m = 0;
+    if (split) {
+        uint64_t rows = 0;
+        for (const auto & m : mats) {
+            rows += (uint64_t) m.dst->ne[0];
+        }
+        split_m = rows <= 2048 ? 1u : 2u;
+        const uint32_t split_s = rows <= 2048 ? 4u : 2u;
+        defines.push_back("SPLIT_S=" + std::to_string(split_s));
+        defines.push_back("SPLIT_M=" + std::to_string(split_m));
+        defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
+    }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
-    const uint32_t rows_per_wg = D3D11_WG_SIZE / tpr;
+    const uint32_t rows_per_wg = split ? 16u * split_m : D3D11_WG_SIZE / tpr;
 
     const d3d11_binding b1 = ggml_d3d11_bind_tensor(src1);
     const size_t        t0 = ggml_type_size(src0->type);   // block size in bytes for quant types
