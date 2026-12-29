@@ -58,6 +58,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync();
     }
     const float mean = scratch[0] / (float) ne0;
+    GroupMemoryBarrierWithGroupSync();   // every thread has to read the sum before thread 0 stores its part of the variance there
 
     // pass 2: variance around the mean
     float var = 0;
