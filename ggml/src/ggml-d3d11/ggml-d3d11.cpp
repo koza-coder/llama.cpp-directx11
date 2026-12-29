@@ -11,6 +11,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-d3d11-reorder.hpp"
 
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
@@ -30,6 +31,7 @@
 #include <dxgi1_6.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -81,6 +83,7 @@ static uint32_t ggml_d3d11_tile_m(ggml_type t) {
 #define D3D11_PARAM_SLOT_COUNT      8192
 #define D3D11_QUERY_CAPACITY        (2 * D3D11_PARAM_SLOT_COUNT)
 #define D3D11_STAGING_SIZE          (64ull * 1024 * 1024)
+#define D3D11_TAIL_SIZE             (16ull * 1024 * 1024)   // exp1631
 #define D3D11_UPLOAD_WAIT_BYTES     (256ull * 1024 * 1024)   // see ggml_backend_d3d11_buffer_set_tensor
 #define D3D11_MEMSET_BYTES_PER_THREAD 16
 // Windows moves whole buffers to system memory when a process is over its VRAM budget. With 256 MiB
@@ -250,6 +253,20 @@ struct d3d11_device_ctx {
     // staging for set/get tensor
     com_ptr<ID3D11Buffer> readback_buf;
 
+    // exp1631: what the host read after the graph with this key; copied into tail_buf behind the next graph with the same key,
+    // so that one wait serves the graph and all its reads
+    struct host_read {
+        ID3D11Buffer * res;
+        size_t         off, size, dst;   // dst = place in tail_buf
+        bool           used;
+    };
+    std::unordered_map<uint64_t, std::vector<host_read>> graph_reads;
+    std::vector<host_read>                               tail_reads;             // the copies in tail_buf
+    com_ptr<ID3D11Buffer>                                tail_buf;
+    uint64_t                                             graph_key  = 0;         // the last computed graph, 0 = none
+    bool                                                 tail_valid = false;     // nothing was written since that graph
+    uint64_t                                             n_tail_hit = 0;
+
     // flash attention block results, grown on demand
     com_ptr<d3d11_res> fa_tmp;
     size_t             fa_tmp_size = 0;
@@ -300,6 +317,11 @@ struct d3d11_device_ctx {
     uint32_t tiled_type_cols[GGML_TYPE_COUNT] = {};   // exp365: dense tiled gate per weight type (device x type table in ggml_d3d11_init_device); 0 = tiled_min_cols
     bool     mv_multi         = GGML_D3D11_MV_MULTI_DEFAULT != 0;   // exp360
     com_ptr<d3d11_res> mmid_scratch;
+    uint64_t           n_srv = 0;              // exp1641: dispatches with a read-only view
+    int                reg_dot = 0;            // exp1647, exp1648: kernel without group memory; 1 = 16+ columns, 2 = any number
+    int                srv_mode = 0;           // exp1641: read-only views in matrix products, 1 = weights, 2 = also src1 (copied)
+    com_ptr<d3d11_res> src1_copy;              // exp1641: src1 of the current product
+    std::map<std::pair<uint64_t, uint64_t>, com_ptr<ID3D11ShaderResourceView>> srvs;
     size_t             mmid_scratch_size = 0;
     com_ptr<d3d11_res> topk_scratch;          // full sorted index rows of a long TOP_K, see ggml_d3d11_argsort
     size_t             topk_scratch_size = 0;
@@ -335,6 +357,7 @@ void d3d11_res::Release() {
         std::lock_guard<std::recursive_mutex> lock(dev->mutex);
         dev->res_map.erase(va);
         dev->uavs.erase(dev->uavs.lower_bound({ va, 0 }), dev->uavs.lower_bound({ va + size, 0 }));
+        dev->srvs.erase(dev->srvs.lower_bound({ va, 0 }), dev->srvs.lower_bound({ va + size, 0 }));
     }
     delete this;
 }
@@ -377,7 +400,7 @@ static com_ptr<d3d11_res> ggml_d3d11_create_buffer(d3d11_device_ctx & dev, size_
     D3D11_BUFFER_DESC desc = {};
     desc.ByteWidth         = (UINT) size;
     desc.Usage             = D3D11_USAGE_DEFAULT;
-    desc.BindFlags         = D3D11_BIND_UNORDERED_ACCESS;
+    desc.BindFlags         = D3D11_BIND_UNORDERED_ACCESS | (dev.srv_mode != 0 ? D3D11_BIND_SHADER_RESOURCE : 0);
     desc.MiscFlags         = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
     com_ptr<ID3D11Buffer> buf;
     HRESULT hr = dev.device->CreateBuffer(&desc, nullptr, buf.put());
@@ -431,6 +454,22 @@ static ID3D11UnorderedAccessView * ggml_d3d11_uav(d3d11_device_ctx & dev, uint64
     }
     ggml_d3d11_check(hr, "CreateUnorderedAccessView");
     return (dev.uavs[{ start, end }] = uav).get();
+}
+
+// exp1641: raw read-only view over [start, end) of a buffer
+static ID3D11ShaderResourceView * ggml_d3d11_srv(d3d11_device_ctx & dev, uint64_t start, uint64_t end) {
+    com_ptr<ID3D11ShaderResourceView> & srv = dev.srvs[{ start, end }];
+    if (!srv) {
+        d3d11_res * res = ggml_d3d11_find_res(dev, start);
+        D3D11_SHADER_RESOURCE_VIEW_DESC d = {};
+        d.Format                = DXGI_FORMAT_R32_TYPELESS;
+        d.ViewDimension         = D3D11_SRV_DIMENSION_BUFFEREX;
+        d.BufferEx.FirstElement = (UINT) ((start - res->va) / 4);
+        d.BufferEx.NumElements  = (UINT) ((end - start + 3) / 4);
+        d.BufferEx.Flags        = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        ggml_d3d11_check(dev.device->CreateShaderResourceView(res->buf.get(), &d, srv.put()), "CreateShaderResourceView");
+    }
+    return srv.get();
 }
 
 static void ggml_d3d11_begin(d3d11_device_ctx & dev, bool compute) {
@@ -757,6 +796,10 @@ static UINT ggml_d3d11_compile_flags(const std::string & key) {
         if (key.find(std::string("SRC0_") + t) != std::string::npos) {
             flags = D3DCOMPILE_SKIP_OPTIMIZATION;
         }
+    }
+    // exp1619: the big prompt tile has its own Q3_K code; BT_NOOPT = without the optimizer, for comparison
+    if (key.find("BIG_TILE") != std::string::npos && key.find("BT_NOOPT") == std::string::npos) {
+        flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
     }
     return flags;
 }
@@ -1231,6 +1274,39 @@ static d3d11_binding ggml_d3d11_bind_tensor(const ggml_tensor * t) {
     return b;
 }
 
+// exp1641: src1 copied into its own buffer, so that it can be read through a read-only view while dst is written
+static d3d11_binding ggml_d3d11_src1_copy(d3d11_device_ctx & dev, const ggml_tensor * src1, d3d11_binding b) {
+    if (dev.srv_mode != 2 || dev.collecting || !ggml_is_contiguous(src1)) {
+        return b;
+    }
+    const size_t   n   = ggml_nbytes(src1);
+    const uint64_t va  = b.va & ~D3D11_VA_WRITTEN;
+    d3d11_res *    res = ggml_d3d11_find_res(dev, va);
+    const uint64_t off = va - res->va + (uint64_t) b.elem_offset * ggml_type_size(src1->type);
+    if (!dev.src1_copy || dev.src1_copy->size < n) {
+        dev.src1_copy = ggml_d3d11_create_buffer(dev, std::max<size_t>(n, 1 << 20), D3D11_HEAP_TYPE_DEFAULT, nullptr);
+        GGML_ASSERT(dev.src1_copy);
+    }
+    const D3D11_BOX box = { (UINT) off, 0, 0, (UINT) (off + n), 1, 1 };
+    dev.ctx->CopySubresourceRegion(dev.src1_copy->buf.get(), 0, 0, 0, 0, res->buf.get(), 0, &box);
+    return { dev.src1_copy->va, 0 };
+}
+
+// exp1568: a weight bound from the start of its buffer, whatever its block size: elem_offset counts whole blocks, rem the bytes left over
+static d3d11_binding ggml_d3d11_bind_weight(const ggml_tensor * t, uint32_t & rem) {
+    auto *       bctx      = (ggml_backend_d3d11_buffer_context *) t->buffer->context;
+    const size_t offset    = ggml_d3d11_tensor_offset(t);
+    const size_t type_size = ggml_type_size(t->type);
+    GGML_ASSERT(bctx->parts.empty() && bctx->size <= D3D11_MAX_BUFFER_BYTES);
+    d3d11_binding b;
+    b.va          = bctx->va;
+    b.elem_offset = (uint32_t) (offset / type_size);
+    rem           = (uint32_t) (offset % type_size);
+    uint64_t & e  = bctx->dev->bind_end[b.va];
+    e = std::max<uint64_t>(e, std::min<uint64_t>(b.va + ((offset + ggml_nbytes(t) + 3) & ~(size_t) 3), b.va + bctx->size));
+    return b;
+}
+
 // The codebook buffer (register b1) of a pipeline, or null. iq1_s, iq2_s and iq3_s compile with the optimizer off (see
 // ggml_d3d11_compile_flags); FXC then fills a static table in every thread (MTT S80: 100 ms instead of a few per mat-vec).
 static ID3D11Buffer * ggml_d3d11_iq_table(d3d11_device_ctx & dev, const std::vector<std::string> & defines) {
@@ -1323,6 +1399,38 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
         hi[i]   = it != dev.bind_end.end() ? it->second : rs[i]->va + rs[i]->size;
     }
     dev.bind_end.clear();
+    // exp1641: slots of a matrix product that can be read-only views: src1 (0) and the weights (1, 4, 7), if no other
+    // slot binds their buffer for writing. All weight slots or none, they share one parameter type in the shader
+    bool srv[D3D11_MAX_ROOT_UAVS] = {};
+    if (dev.srv_mode != 0 && (pipeline.source == hlsl_mul_mat_vec || pipeline.source == hlsl_mul_mat_tiled)) {
+        const auto has = [&](const char * d) { return std::find(pipeline.defines.begin(), pipeline.defines.end(), d) != pipeline.defines.end(); };
+        const size_t nw = pipeline.source != hlsl_mul_mat_vec || has("MMID") ? 1 : has("N_MATS=3") ? 3 : has("N_MATS=2") ? 2 : 1;
+        bool can[D3D11_MAX_ROOT_UAVS] = {};
+        can[0] = true;
+        for (size_t w = 0; w < nw; w++) { can[1 + 3 * w] = true; }
+        for (size_t i = 0; i < n; i++) {
+            srv[i] = can[i] && rs[i] && !out[i];
+            for (size_t j = 0; j < n; j++) {
+                srv[i] = srv[i] && (rs[j] != rs[i] || (can[j] && !out[j]));
+            }
+        }
+        bool all = true;
+        for (size_t w = 0; w < nw; w++) { all = all && srv[1 + 3 * w]; }
+        for (size_t w = 0; w < nw; w++) { srv[1 + 3 * w] = all; }
+        if (!all) {
+            for (size_t w = 0; w < nw; w++) { srv[0] = srv[0] && rs[0] != rs[1 + 3 * w]; }
+        }
+    }
+    // exp1652: F16 keys and values of flash attention, if no other slot uses their buffer
+    if (dev.srv_mode != 0 && pipeline.source == hlsl_flash_attn && n >= 3) {
+        static const bool on = [] { const char * e = getenv("GGML_D3D11_SRV_FA"); return e == nullptr || atoi(e) != 0; }();
+        const auto has = [&](const char * d) { return std::find(pipeline.defines.begin(), pipeline.defines.end(), d) != pipeline.defines.end(); };
+        bool ok = on && !has("COMBINE") && has("K_F16") && has("V_F16") && rs[1] && rs[2] && !out[1] && !out[2];
+        for (size_t j = 0; j < n; j++) {
+            ok = ok && (j == 1 || j == 2 || (rs[j] != rs[1] && rs[j] != rs[2]));
+        }
+        srv[1] = srv[2] = ok;
+    }
     // D3D11 refuses two UAVs of one buffer in one dispatch, even when their ranges do not overlap.
     // Of the slots that share a buffer, one keeps it: the written one (a node output), else the last.
     // The others use copies; a written copy is copied back after the dispatch.
@@ -1330,12 +1438,12 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
     int      alias[D3D11_MAX_ROOT_UAVS];
     std::fill(alias, alias + D3D11_MAX_ROOT_UAVS, -1);
     for (size_t i = 0; i < n; i++) {
-        if (!rs[i]) {
+        if (!rs[i] || srv[i]) {
             continue;
         }
         size_t keep = i;
         for (size_t j = 0; j < n; j++) {
-            if (rs[j] == rs[i] && (out[j] ? (!out[keep] || j > keep) : (!out[keep] && j > keep))) {
+            if (rs[j] == rs[i] && !srv[j] && (out[j] ? (!out[keep] || j > keep) : (!out[keep] && j > keep))) {
                 keep = j;
             }
         }
@@ -1366,10 +1474,19 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
     d3d11_pipeline * pl = &pipeline;
     std::vector<std::string> alias_defines;
     for (size_t i = 0; i < n; i++) {
-        views[i] = rs[i] && alias[i] < 0 ? ggml_d3d11_uav(dev, lo[i], hi[i]) : nullptr;
+        views[i] = rs[i] && alias[i] < 0 && !srv[i] ? ggml_d3d11_uav(dev, lo[i], hi[i]) : nullptr;
+        if (srv[i]) {
+            alias_defines.push_back("ALIAS_" + std::to_string(i) + "=s" + std::to_string(i));
+            if (i == 1 && pipeline.source != hlsl_flash_attn) {
+                alias_defines.push_back("SRV_W");
+            }
+        }
         if (alias[i] >= 0) {
             alias_defines.push_back("ALIAS_" + std::to_string(i) + "=" + std::to_string(alias[i]));
         }
+    }
+    if (std::any_of(srv, srv + n, [](bool x) { return x; })) {
+        alias_defines.push_back("SRV_VIEWS");
     }
     if (!alias_defines.empty()) {
         std::vector<std::string> defs = pipeline.defines;
@@ -1383,6 +1500,14 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
         dev.ctx->CSSetConstantBuffers(1, 1, &iq);
     }
     dev.ctx->CSSetUnorderedAccessViews(0, std::min<UINT>(dev.max_uavs, D3D11_MAX_ROOT_UAVS), views, nullptr);
+    bool any_srv = false;
+    for (size_t i = 0; i < n; i++) {
+        if (srv[i]) {   // after the UAVs: a buffer still bound for writing would leave the read-only view empty
+            ID3D11ShaderResourceView * v = ggml_d3d11_srv(dev, lo[i], hi[i]);
+            dev.ctx->CSSetShaderResources((UINT) i, 1, &v);
+            any_srv = true;
+        }
+    }
     bool aliased = false;
     for (size_t i = 0; i < n; i++) {
         aliased = aliased || (rs[i] && lo[i] != (uavs[i] & ~D3D11_VA_WRITTEN));
@@ -1391,6 +1516,11 @@ static void ggml_d3d11_dispatch(d3d11_device_ctx &                             d
         dev.ctx->End(ggml_d3d11_prof_stamp(dev, 4 * prof_k + 1));
     }
     dev.ctx->Dispatch(wg_x, wg_y, 1);
+    if (any_srv) {
+        ID3D11ShaderResourceView * none[8] = {};
+        dev.ctx->CSSetShaderResources(0, 8, none);
+        dev.n_srv++;
+    }
     if (dev.profile) {
         dev.ctx->End(ggml_d3d11_prof_stamp(dev, 4 * prof_k + 2));
     }
@@ -1415,6 +1545,7 @@ static void ggml_d3d11_buffer_memset(d3d11_device_ctx & dev, D3D11_GPU_VIRTUAL_A
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(dev.mutex);
+    dev.tail_valid = false;   // exp1631
     const uint32_t val32 = (uint32_t) value * 0x01010101u;
 
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "memset", hlsl_memset,
@@ -1746,6 +1877,7 @@ static bool ggml_d3d11_mul_mat_vec_type(ggml_type t) {
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_TQ2_0:
         case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
@@ -1789,6 +1921,8 @@ static bool ggml_d3d11_tiled_type(ggml_type t) {
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
             return true;
@@ -1799,8 +1933,17 @@ static bool ggml_d3d11_tiled_type(ggml_type t) {
 
 // Is this product worth the tiled kernel, and can that kernel express it? Long prompts only: for a
 // handful of columns the matvec kernel wins, because a tile of 32 columns would be mostly padding.
+static bool ggml_d3d11_reg_dot(const d3d11_device_ctx & dev, const ggml_tensor * src0, const ggml_tensor * src1) {
+    return dev.reg_dot != 0 && src1->type == GGML_TYPE_F32 && (src0->ne[0] % 32 == 0 || src0->type == GGML_TYPE_F32) &&   // exp1677: F32 with any K
+           (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 ||
+            src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K);   // exp1649: the last four
+}
+
 static bool ggml_d3d11_use_tiled(const d3d11_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1,
                                  ggml_tensor * dst) {
+    if (dev.reg_dot == 2 && src0->ne[0] % 32 == 0 && ggml_d3d11_reg_dot(dev, src0, src1) && dst->type == GGML_TYPE_F32) {
+        return true;   // exp1648
+    }
     const uint32_t t_cols = (uint32_t) src0->type < (uint32_t) GGML_TYPE_COUNT ? dev.tiled_type_cols[src0->type] : 0;   // exp365
     const uint32_t gate   = t_cols != 0 ? t_cols : dev.tiled_min_cols;
     return gate != 0 && (uint32_t) dst->ne[1] >= gate &&
@@ -1927,15 +2070,29 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
     // the big tile packs src1 to 16-bit floats: not allowed when the graph asks for BF16 or F32 precision (values above 65504)
     const ggml_prec src1_prec = ggml_prec_get_src(dst, 1);
     const bool      src1_f32  = src1_prec == GGML_PREC_F32 || src1_prec == GGML_PREC_BF16;
+    // exp1619: Q3_K in the big tile: 0 = no, 1 = yes, 2 = yes, compiled without the optimizer
+    static const int bt_q3k_env = [] { const char * e = getenv("GGML_D3D11_BT_Q3K"); return e ? atoi(e) : -1; }();
+    const int        bt_q3k     = std::max(bt_q3k_env, 0);   // off: Iris Xe 228 -> 121 ms per product (exp1619), but "device removed" in 3 of 4 speed tests (exp1650)
     const bool big = bt_on && !src1_f32 && dst->ne[1] >= 64 && src0->ne[0] % 32 == 0 &&
-                     (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
+                     (src0->type == GGML_TYPE_Q4_0 || (bt_q3k != 0 && src0->type == GGML_TYPE_Q3_K) || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_K ||
                       src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_F16);
-    const uint32_t tile_m = big ? 128u : ggml_d3d11_tile_m(src0->type);
-    const uint32_t tile_n = big ? 64u : 32u;
+    const bool     reg    = !big && ggml_d3d11_reg_dot(dev, src0, src1);
+    const bool     one    = reg && dst->ne[1] == 1;
+    const bool     few    = reg && dst->ne[1] < 16 && !one;
+    // exp1651: { rows, columns, threads } per thread / group
+    static const std::array<uint32_t, 3> rd1 = [] { std::array<uint32_t, 3> v = { 16, 1, 32 }; if (const char * e = getenv("GGML_D3D11_RD1")) { sscanf(e, "%u,%u", &v[0], &v[2]); } return v; }();
+    static const std::array<uint32_t, 3> rdn = [] { std::array<uint32_t, 3> v = { 8, 4, 128 }; if (const char * e = getenv("GGML_D3D11_RDN")) { sscanf(e, "%u,%u,%u", &v[0], &v[1], &v[2]); } return v; }();
+    const uint32_t rd_r   = one ? rd1[0] : few ? 8u : rdn[0];
+    const uint32_t rd_c   = one ? 1u : few ? 4u : rdn[1];
+    const uint32_t tile_n = big ? 64u : one ? 1u : few ? 4u : 32u;
+    const uint32_t tile_m = big ? 128u : reg ? (one ? rd1[2] : few ? 32u : rdn[2]) / (tile_n / rd_c) * rd_r : ggml_d3d11_tile_m(src0->type);
     if (big) {
         for (const char * d : { "BIG_TILE", "BT_TM=128", "BT_TN=64", "BT_RM=8", "BT_RN=4", "BT_LAYOUT=1", "BT_ASPLIT=1", "BT_AMODE=2",
                                 "BT_BVEC=1", "BT_HALF=1" }) {
             defines.push_back(d);
+        }
+        if (src0->type == GGML_TYPE_Q3_K && bt_q3k == 2) {
+            defines.push_back("BT_NOOPT");
         }
     } else {
         if (src0->ne[0] % 32 != 0) {
@@ -1943,6 +2100,14 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
         }
         if (tile_m != 64) {
             defines.push_back("TILE_M=" + std::to_string(tile_m));
+        }
+        if (reg) {
+            defines.push_back("REG_DOT");
+            if (tile_n != 32) {
+                defines.push_back("TILE_N=" + std::to_string(tile_n));
+            }
+            defines.push_back("RD_C=" + std::to_string(rd_c));
+            defines.push_back("RD_R=" + std::to_string(rd_r));
         }
     }
     if (dst_ld != 0) {
@@ -1958,7 +2123,7 @@ static void ggml_d3d11_mul_mat_tiled(d3d11_device_ctx & dev, ggml_tensor * src0,
     }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "mul_mat_tiled", hlsl_mul_mat_tiled, defines);
 
-    const d3d11_binding b1 = ggml_d3d11_bind_tensor(src1);
+    const d3d11_binding b1 = ggml_d3d11_src1_copy(dev, src1, ggml_d3d11_bind_tensor(src1));
     const d3d11_binding bd = ggml_d3d11_bind_tensor(dst);
     const size_t        t0 = ggml_type_size(src0->type);
     const size_t        t1 = ggml_type_size(src1->type);
@@ -2016,7 +2181,15 @@ static void ggml_d3d11_mul_mat_scalar(d3d11_device_ctx & dev, ggml_tensor * src0
 
 static void ggml_d3d11_mul_mat_segmented(d3d11_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1, ggml_tensor * dst);
 
-static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1, const std::vector<d3d11_mat_slot> & mats) {
+// is the split kernel used for this product (one column at a time on Moore Threads)? exp1548
+static bool ggml_d3d11_split_kernel(const d3d11_device_ctx & dev, const ggml_tensor * src0, const ggml_tensor * src1) {
+    static const int env = [] { const char * e = getenv("GGML_D3D11_MV_SPLIT"); return e ? atoi(e) : 1; }();
+    return (env == 2 || (env == 1 && dev.vendor_id == 0x1ED5)) && src1->type == GGML_TYPE_F32 &&
+           (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+}
+
+// exp1568: glu = 1 (SWIGLU) or 2 (GEGLU): mats = { gate, up }, both with the GLU node as dst; split kernel only (see ggml_d3d11_fusable_glu)
+static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1, const std::vector<d3d11_mat_slot> & mats, int glu = 0) {
     GGML_ASSERT(!mats.empty() && mats.size() <= 3);
     ggml_tensor * src0 = mats[0].src0;
     if (mats.size() == 1 && mats[0].add == nullptr && ggml_d3d11_seg_spans(src0)) {
@@ -2080,7 +2253,7 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
     // exp1105 part 8: src1 column in groupshared for one-thread-per-row single-column Q4_0/Q8_0 products (default: Zhaoxin 0x1d17)
     {
         static const int lds_env = [] { const char * e = getenv("GGML_D3D11_MV_LDS"); return e ? (atoi(e) != 0 ? 1 : 0) : -1; }();
-        const bool lds_on = lds_env >= 0 ? lds_env != 0 : dev.vendor_id == 0x1d17;
+        const bool lds_on = lds_env >= 0 ? lds_env != 0 : dev.vendor_id == 0x1d17 && dev.srv_mode == 0;
         if (lds_on && one_col && !multi_col && (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_1) &&
             src1->type == GGML_TYPE_F32 && src0->ne[0] % 32 == 0 && src0->ne[0] <= 4096) {
             const int64_t lds_k = src0->ne[0] <= 1024 ? 1024 : src0->ne[0] <= 2048 ? 2048 : 4096;   // part 9: few variants (FXC is slow on the C-960 host)
@@ -2106,25 +2279,31 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
     // exp1548 (DX12 exp1536): the MTT S80 is busy only from ~50000 threads on, whole-number operations and shifts are slow there.
     // Kernel with the blocks of a row split over SPLIT_S groups of 128 threads and SPLIT_M rows per thread that share the src1 values.
     // GGML_D3D11_MV_SPLIT=0 turns it off, 2 turns it on for every GPU
-    static const int split_env = [] { const char * e = getenv("GGML_D3D11_MV_SPLIT"); return e ? atoi(e) : 1; }();
-    const bool split = (split_env == 2 || (split_env == 1 && dev.vendor_id == 0x1ED5)) && one_col && !multi_col && src1->type == GGML_TYPE_F32 &&
-                       (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    const bool split = one_col && !multi_col && ggml_d3d11_split_kernel(dev, src0, src1);
     uint32_t split_m = 0;
     if (split) {
         uint64_t rows = 0;
         for (const auto & m : mats) {
             rows += (uint64_t) m.dst->ne[0];
         }
-        split_m = rows <= 2048 ? 1u : 2u;
-        const uint32_t split_s = rows <= 2048 ? 4u : 2u;
+        split_m = rows <= 2048 && !glu ? 1u : 2u;
+        const uint32_t split_s = rows <= 2048 && !glu ? 4u : 2u;
         defines.push_back("SPLIT_S=" + std::to_string(split_s));
         defines.push_back("SPLIT_M=" + std::to_string(split_m));
         defines.push_back("WG_SIZE=" + std::to_string(128 * split_s));
     }
+    GGML_ASSERT(split || (!glu && mats.size() == 1));
+    const bool w_rem = mats.size() > 1;   // weights bound from the buffer start, see ggml_d3d11_bind_weight
+    if (w_rem) {
+        defines.push_back("W_REM");
+    }
+    if (glu) {
+        defines.push_back("FUSE_GLU=" + std::to_string(glu));
+    }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
-    const uint32_t rows_per_wg = split ? 16u * split_m : D3D11_WG_SIZE / tpr;
+    const uint32_t rows_per_wg = glu ? 16u : split ? 16u * split_m : D3D11_WG_SIZE / tpr;
 
-    const d3d11_binding b1 = ggml_d3d11_bind_tensor(src1);
+    const d3d11_binding b1 = ggml_d3d11_src1_copy(dev, src1, ggml_d3d11_bind_tensor(src1));
     const size_t        t0 = ggml_type_size(src0->type);   // block size in bytes for quant types
     const size_t        t1 = ggml_type_size(src1->type);
     ggml_tensor * dst0 = mats[0].dst;
@@ -2140,6 +2319,7 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
     const size_t col0_idx = 10;
     std::vector<D3D11_GPU_VIRTUAL_ADDRESS> uavs = { b1.va };
     uint32_t total_wg = 0;
+    uint32_t rem[3]   = {};
     for (size_t i = 0; i < 3; i++) {
         if (i >= mats.size()) {
             for (int j = 0; j < 14; j++) {
@@ -2148,11 +2328,11 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
             continue;
         }
         const d3d11_mat_slot & m  = mats[i];
-        const d3d11_binding    b0 = ggml_d3d11_bind_tensor(m.src0);
+        const d3d11_binding    b0 = w_rem ? ggml_d3d11_bind_weight(m.src0, rem[i]) : ggml_d3d11_bind_tensor(m.src0);
         const d3d11_binding    bd = ggml_d3d11_bind_tensor(m.dst);
         const d3d11_binding    ba = m.add ? ggml_d3d11_bind_tensor(m.add) : d3d11_binding{ 0, 0 };
         if (i > 0) {
-            params[10 + i] = total_wg;
+            params[10 + i] = glu ? 0xFFFFFFFFu : total_wg;   // glu: every group computes both matrices
         }
         params.insert(params.end(), {
             b0.elem_offset, bd.elem_offset, (uint32_t) m.dst->ne[0],
@@ -2162,7 +2342,12 @@ static void ggml_d3d11_mul_mat_group(d3d11_device_ctx & dev, ggml_tensor * src1,
             m.add ? (uint32_t) (m.add->nb[1] / 4) : 0u, m.add ? (uint32_t) (m.add->nb[2] / 4) : 0u, m.add ? (uint32_t) (m.add->nb[3] / 4) : 0u,
         });
         uavs.insert(uavs.end(), { b0.va, bd.va, ba.va });
-        total_wg += CEIL_DIV((uint32_t) m.dst->ne[0], rows_per_wg) * (uint32_t) (m.dst->ne[2] * m.dst->ne[3]);
+        if (!glu || i == 0) {
+            total_wg += CEIL_DIV((uint32_t) m.dst->ne[0], rows_per_wg) * (uint32_t) (m.dst->ne[2] * m.dst->ne[3]);
+        }
+    }
+    if (w_rem) {
+        params.insert(params.end(), { rem[0], rem[1], rem[2] });
     }
     // columns are processed 4 at a time; every chunk re-reads src0 (fine for decode, slow for long prompts)
     for (uint32_t col0 = 0; col0 < (uint32_t) dst0->ne[1]; col0 += max_cols) {
@@ -2272,6 +2457,13 @@ static void ggml_d3d11_mul_mat_id(d3d11_device_ctx & dev, ggml_tensor * as, ggml
         return;
     }
     std::vector<std::string> defines = { define, "TPR=" + std::to_string(tpr), "N_MATS=1", "MMID" };
+    // exp1679: every workgroup has one column, so the one-column kernels fit (not F32, as in ggml_d3d11_mul_mat_group).
+    // GGML_D3D11_MMID_FAST=1/0 forces it on/off; on by default where it was measured (Intel, Moore Threads)
+    static const char * fast_env = getenv("GGML_D3D11_MMID_FAST");
+    const bool fast = fast_env ? atoi(fast_env) != 0 : (dev.vendor_id == 0x8086 || dev.vendor_id == 0x1ed5);
+    if (fast && as->type != GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
+        defines.push_back("ONE_COL");
+    }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "mul_mat_vec", hlsl_mul_mat_vec, defines);
 
     const d3d11_binding b0 = ggml_d3d11_bind_tensor(as);
@@ -2397,6 +2589,46 @@ static ggml_tensor * ggml_d3d11_fusable_addend(const ggml_tensor * mm, const ggm
     return other;
 }
 
+static bool ggml_d3d11_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if ((a->view_src ? a->view_src : a)->buffer != (b->view_src ? b->view_src : b)->buffer) {
+        return false;   // the data pointers of every D3D11 buffer start at the same number
+    }
+    const char * alo = (const char *) a->data;
+    const char * blo = (const char *) b->data;
+    return alo < blo + ggml_nbytes(b) && blo < alo + ggml_nbytes(a);
+}
+
+// exp1568: a gate and an up product (nodes i, i + 1) whose only reader is the SWIGLU / GEGLU at node i + 2: one dispatch writes the GLU result.
+// Only for the split matrix-vector kernel (the caller checks that). GGML_D3D11_FUSE_GLU=0/1; on by default for Moore Threads.
+// Returns 0 (not fused), 1 (SWIGLU) or 2 (GEGLU) and then changes mats to { gate, up } with the GLU node as dst.
+static int ggml_d3d11_fusable_glu(const ggml_cgraph * cgraph, int i, int j, ggml_tensor * src1, std::vector<d3d11_mat_slot> & mats) {
+    if (mats.size() != 2 || j != i + 2 ||
+        mats[0].add || mats[1].add || j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_GLU) {
+        return 0;
+    }
+    ggml_tensor *     glu = cgraph->nodes[j];
+    const ggml_glu_op op  = ggml_get_glu_op(glu);
+    if ((op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_GEGLU) || !glu->src[1] || ggml_nrows(glu) != 1 || glu->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(glu) ||
+        !ggml_are_same_shape(mats[0].dst, mats[1].dst) || ggml_d3d11_ranges_overlap(glu, src1) ||
+        !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    if (glu->src[0] == mats[1].dst && glu->src[1] == mats[0].dst) {
+        std::swap(mats[0], mats[1]);
+    } else if (glu->src[0] != mats[0].dst || glu->src[1] != mats[1].dst) {
+        return 0;
+    }
+    mats[0].dst = mats[1].dst = glu;
+    return op == GGML_GLU_OP_SWIGLU ? 1 : 2;
+}
+
+// one view covers the whole buffer of t, see ggml_d3d11_bind_weight
+static bool ggml_d3d11_whole_view(const ggml_tensor * t) {
+    const auto * c = (const ggml_backend_d3d11_buffer_context *) (t->view_src ? t->view_src : t)->buffer->context;
+    return c->parts.empty() && c->size <= D3D11_MAX_BUFFER_BYTES;
+}
+
 // encode the MUL_MAT at node i together with up to two following MUL_MATs that share src1, each with its
 // optional bias/residual ADD; returns the number of graph nodes consumed
 static int ggml_d3d11_encode_mul_mat_group(d3d11_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
@@ -2417,14 +2649,22 @@ static int ggml_d3d11_encode_mul_mat_group(d3d11_device_ctx & dev, const ggml_cg
     }
     std::vector<d3d11_mat_slot> mats;
     int j = i;
-    // D3D11: a group writes several dst tensors that share a buffer, and all but the last slot would be copies
-    const size_t max_mats = 1;
+    // exp1568: several products in one dispatch, only for the split kernel (one column); all tensors of one buffer share a view, so no copies.
+    // GGML_D3D11_MV_GROUP=0/1 (groups of up to 3) and GGML_D3D11_FUSE_GLU=0/1 (gate + up + GLU); on by default for Moore Threads
+    static const char * group_on_env = getenv("GGML_D3D11_MV_GROUP");
+    const bool group_on = group_on_env ? atoi(group_on_env) != 0 : dev.vendor_id == 0x1ed5;   // exp1678: MTT S80 Qwen3.5-9B Q4_K_M tg64 18.3 -> 20.5 t/s with all joins
+    static const char * glu_on_env = getenv("GGML_D3D11_FUSE_GLU");
+    const bool glu_on = glu_on_env ? atoi(glu_on_env) != 0 : dev.vendor_id == 0x1ed5;
+    const bool   can_group = (group_on || glu_on) && !dev.no_fuse && dev.max_uavs >= 10 && first->ne[1] == 1 && ggml_d3d11_split_kernel(dev, first->src[0], src1) &&
+                             ggml_d3d11_whole_view(first->src[0]);
+    const size_t max_mats  = can_group ? (group_on ? 3 : 2) : 1;
     while (j < cgraph->n_nodes && mats.size() < max_mats) {
         ggml_tensor * node = cgraph->nodes[j];
-        if (node->op != GGML_OP_MUL_MAT || node->src[1] != src1 || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+        if (node->op != GGML_OP_MUL_MAT || node->src[2] || node->src[3] || node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) != (first->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
             node->src[0]->type != first->src[0]->type || node->src[0]->ne[0] != first->src[0]->ne[0] ||
             node->src[0]->ne[2] != first->src[0]->ne[2] || node->src[0]->ne[3] != first->src[0]->ne[3] ||
-            node->src[0]->nb[0] != ggml_type_size(node->src[0]->type)) {
+            node->src[0]->nb[0] != ggml_type_size(node->src[0]->type) || (!mats.empty() && !ggml_d3d11_whole_view(node->src[0]))) {
             break;
         }
         bool independent = true;
@@ -2456,6 +2696,14 @@ static int ggml_d3d11_encode_mul_mat_group(d3d11_device_ctx & dev, const ggml_cg
         // first node did not pass the group checks (e.g. non-contiguous dst): plain path
         ggml_d3d11_mul_mat(dev, first->src[0], src1, first);
         return 1;
+    }
+    if (const int glu = glu_on ? ggml_d3d11_fusable_glu(cgraph, i, j, src1, mats) : 0) {
+        ggml_d3d11_mul_mat_group(dev, src1, mats, glu);
+        return 3;
+    }
+    if (!group_on && mats.size() > 1) {   // collected for the GLU only
+        mats.resize(1);
+        j = i + (mats[0].add ? 2 : 1);
     }
     ggml_d3d11_mul_mat_group(dev, src1, mats);
     return j - i;
@@ -3108,6 +3356,60 @@ static void ggml_d3d11_dsv4_hc_post(d3d11_device_ctx & dev, ggml_tensor * dst, g
     };
     ggml_d3d11_dispatch(dev, pipeline, params, { bx.va, br.va, bp.va, bc.va, bd.va },
                         CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
+}
+
+// exp1385: TOP_K_MASK, one workgroup per dst row (see hlsl/top_k_mask.hlsl)
+static void ggml_d3d11_top_k_mask(d3d11_device_ctx & dev, ggml_tensor * dst) {
+    ggml_tensor * mask   = dst->src[0];
+    ggml_tensor * top_k  = dst->src[1];
+    ggml_tensor * score  = dst->src[2];
+    ggml_tensor * blocks = dst->src[3];
+    ggml_tensor * extra  = dst->src[4];
+
+    const bool     f16  = dst->type == GGML_TYPE_F16;
+    const uint32_t n_kv = (uint32_t) mask->ne[0];
+    const uint32_t ts   = (uint32_t) ggml_type_size(dst->type);
+    const d3d11_binding bd = ggml_d3d11_bind_tensor(dst);
+
+    std::vector<std::string> defines;
+    if (f16) {
+        defines.push_back("F16");
+        // whole-word fill when every dst row starts on a 4-byte boundary and holds whole words
+        if (n_kv % 2 == 0 && bd.elem_offset % 2 == 0 && (dst->nb[1] % 4) == 0 && (dst->nb[2] % 4) == 0 && (dst->nb[3] % 4) == 0) {
+            defines.push_back("ALIGNED");
+        }
+    }
+    if (score) {
+        defines.push_back("HAS_SCORE");
+    }
+    if (blocks) {
+        defines.push_back("HAS_BLOCKS");
+    }
+    if (extra) {
+        defines.push_back("HAS_EXTRA");
+    }
+    d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "top_k_mask", hlsl_top_k_mask, defines);
+
+    const d3d11_binding bm  = ggml_d3d11_bind_tensor(mask);
+    const d3d11_binding bk  = ggml_d3d11_bind_tensor(top_k);
+    const d3d11_binding bs  = score  ? ggml_d3d11_bind_tensor(score)  : bm;
+    const d3d11_binding bb  = blocks ? ggml_d3d11_bind_tensor(blocks) : bm;
+    const d3d11_binding be  = extra  ? ggml_d3d11_bind_tensor(extra)  : bm;
+    auto el = [](const ggml_tensor * t, int d) { return (uint32_t) (t->nb[d] / ggml_type_size(t->type)); };
+    const uint32_t n_pick = (uint32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : mask->ne[0]);
+    const std::vector<uint32_t> params = {
+        bm.elem_offset, bk.elem_offset, bs.elem_offset, bb.elem_offset, be.elem_offset, bd.elem_offset,
+        n_kv, (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],
+        (uint32_t) mask->ne[1], (uint32_t) mask->ne[2], (uint32_t) mask->ne[3],
+        (uint32_t) top_k->ne[0], n_pick, (uint32_t) (blocks ? blocks->ne[0] : 1), (uint32_t) (extra ? extra->ne[0] : 0),
+        el(mask, 1), el(mask, 2), el(mask, 3),
+        (uint32_t) (dst->nb[1] / ts), (uint32_t) (dst->nb[2] / ts), (uint32_t) (dst->nb[3] / ts),
+        el(top_k, 0), el(top_k, 1), el(top_k, 2), el(top_k, 3),
+        score ? el(score, 0) : 0u, score ? el(score, 1) : 0u, score ? el(score, 2) : 0u, score ? el(score, 3) : 0u,
+        blocks ? el(blocks, 0) : 0u, blocks ? el(blocks, 1) : 0u,
+        extra ? el(extra, 0) : 0u, extra ? el(extra, 1) : 0u, extra ? el(extra, 2) : 0u, extra ? el(extra, 3) : 0u,
+    };
+    ggml_d3d11_dispatch(dev, pipeline, params, { bm.va, bk.va, bs.va, bb.va, be.va, bd.va }, (uint32_t) ggml_nrows(dst));
 }
 
 static void ggml_d3d11_dsv4_hc_comb(d3d11_device_ctx & dev, ggml_tensor * dst) {
@@ -3793,6 +4095,10 @@ static void ggml_d3d11_soft_max(d3d11_device_ctx & dev, ggml_tensor * src0, ggml
     if (src2) {
         defines.push_back("HAS_SINK");
     }
+    static const bool cache_array = [] { const char * e = getenv("GGML_D3D11_SOFTMAX_ARRAY"); return e && atoi(e) != 0; }();   // old form, for comparison
+    if (cache_array) {
+        defines.push_back("CACHE_ARRAY");
+    }
     d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "soft_max", hlsl_soft_max, defines);
 
     const d3d11_binding b0 = ggml_d3d11_bind_tensor(src0);
@@ -4085,6 +4391,12 @@ static void ggml_d3d11_gated_delta_net(d3d11_device_ctx & dev, ggml_tensor * dst
     if (g->ne[0] == S_v) {
         defines.push_back("KDA");
     }
+    // exp1623: pending words to run before the new ones; with keep the state after them is the state output
+    const bool replay = dst->src[6] != nullptr;
+    const bool keep   = replay && ggml_get_op_params_i32(dst, 2) != 0;
+    if (replay) {
+        defines.push_back("REPLAY");
+    }
     // LANES threads per state row (one thread per row leaves the GPU idle: Qwen3.5-9B has 32 x 128 rows per sequence);
     // GGML_D3D11_GDN_LANES=1 = one thread per row
     static const char * lanes_env = getenv("GGML_D3D11_GDN_LANES");
@@ -4119,12 +4431,26 @@ static void ggml_d3d11_gated_delta_net(d3d11_device_ctx & dev, ggml_tensor * dst
         n_rows, ggml_d3d11_u32_from_f32(1.0f / sqrtf((float) S_v)),
         bd.elem_offset + S_v * H * n_tokens * n_seqs, S_v * S_v * H * n_seqs,   // offset_st, st_slot_stride
     };
+    std::array<d3d11_binding, 4> brep = {};   // pending k, v, gates + betas, number of words to replay per sequence
+    if (replay) {
+        for (int i = 0; i < 4; i++) {
+            brep[i] = ggml_d3d11_bind_tensor(dst->src[6 + i]);
+            params.push_back(brep[i].elem_offset);
+        }
+        for (int i = 6; i < 9; i++) {
+            for (int d = 1; d < 4; d++) {
+                params.push_back((uint32_t) (dst->src[i]->nb[d] / 4));
+            }
+        }
+        params.push_back((uint32_t) ggml_get_op_params_i32(dst, 1));
+        params.push_back(keep ? 1u : 0u);
+    }
     const size_t t0_idx = 30;
 
     // with one snapshot the state carries over between token ranges, so long prompts are split to bound the
     // work per command list (same budget as flash attention)
     const uint64_t tok_work = std::max<uint64_t>(1, (uint64_t) n_rows * 3 * S_v);
-    const uint32_t chunk    = K == 1 ? (uint32_t) std::max<uint64_t>(1, D3D11_FLASH_ATTN_WORK / tok_work) : n_tokens;
+    const uint32_t chunk    = K == 1 && !keep ? (uint32_t) std::max<uint64_t>(1, D3D11_FLASH_ATTN_WORK / tok_work) : n_tokens;
     const bool     big      = (uint64_t) n_tokens * tok_work > D3D11_FLASH_ATTN_WORK;
     for (uint32_t t0 = 0; t0 < n_tokens; t0 += chunk) {
         params[t0_idx]     = t0;
@@ -4134,7 +4460,11 @@ static void ggml_d3d11_gated_delta_net(d3d11_device_ctx & dev, ggml_tensor * dst
             ggml_d3d11_submit_and_wait(dev);
             ggml_d3d11_begin(dev, true);
         }
-        ggml_d3d11_dispatch(dev, pipeline, params, { bq.va, bk.va, bv.va, bg.va, bb.va, bs.va, bd.va },
+        std::vector<decltype(bq.va)> uavs = { bq.va, bk.va, bv.va, bg.va, bb.va, bs.va, bd.va };
+        if (replay) {
+            uavs.insert(uavs.end(), { brep[0].va, brep[1].va, brep[2].va, brep[3].va });
+        }
+        ggml_d3d11_dispatch(dev, pipeline, params, uavs,
                             CEIL_DIV(n_rows * lanes, (uint32_t) D3D11_WG_SIZE));
     }
 }
@@ -4388,6 +4718,116 @@ static int ggml_d3d11_encode_hc_post_gate(d3d11_device_ctx & dev, const ggml_cgr
     return n;
 }
 
+// exp1568: [ADD +] SILU / SIGMOID / SOFTPLUS + MUL as one dispatch: dst = act(a [+ c]) * b (gates of the linear attention, SILU + MUL MLPs).
+// GGML_D3D11_FUSE_ACT=0/1; on by default for Moore Threads. Returns the nodes consumed, 0 = not fused.
+static int ggml_d3d11_encode_act_mul(d3d11_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    static const char * on_env = getenv("GGML_D3D11_FUSE_ACT");
+    const bool on = on_env ? atoi(on_env) != 0 : dev.vendor_id == 0x1ed5;
+    if (!on || dev.no_fuse) {
+        return 0;
+    }
+    ggml_tensor * add = cgraph->nodes[i]->op == GGML_OP_ADD ? cgraph->nodes[i] : nullptr;
+    const int     n   = add ? 3 : 2;
+    if (add ? !ggml_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }) : !ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+        return 0;
+    }
+    ggml_tensor *       un  = cgraph->nodes[i + n - 2];
+    ggml_tensor *       mul = cgraph->nodes[i + n - 1];
+    ggml_tensor *       a   = add ? add->src[0] : un->src[0];
+    ggml_tensor *       c   = add ? add->src[1] : nullptr;
+    ggml_tensor *       b   = mul->src[0] == un ? mul->src[1] : mul->src[0];
+    const ggml_unary_op op  = ggml_get_unary_op(un);
+    if ((op != GGML_UNARY_OP_SILU && op != GGML_UNARY_OP_SIGMOID && op != GGML_UNARY_OP_SOFTPLUS) || b == un || (add && un->src[0] != add) ||
+        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || (c && c->type != GGML_TYPE_F32) || un->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, mul) || !ggml_is_contiguous(mul)) {
+        return 0;
+    }
+    // dst may share memory with an input only element by element
+    const std::array<ggml_tensor *, 3> in = { a, b, c };
+    for (const ggml_tensor * t : in) {
+        if (t && ggml_d3d11_ranges_overlap(t, mul) && !(t->data == mul->data && ggml_are_same_shape(t, mul) && ggml_is_contiguous(t))) {
+            return 0;
+        }
+    }
+    std::vector<std::string> defines = { op == GGML_UNARY_OP_SILU ? "SILU" : op == GGML_UNARY_OP_SIGMOID ? "SIGMOID" : "SOFTPLUS" };
+    if (c) {
+        defines.push_back("HAS_ADD");
+    }
+    d3d11_pipeline &    pipeline = ggml_d3d11_get_pipeline(dev, "act_mul", hlsl_act_mul, defines);
+    const d3d11_binding ba = ggml_d3d11_bind_tensor(a);
+    const d3d11_binding bb = ggml_d3d11_bind_tensor(b);
+    const d3d11_binding bc = c ? ggml_d3d11_bind_tensor(c) : ba;
+    const d3d11_binding bd = ggml_d3d11_bind_tensor(mul);
+    const ggml_tensor * cc = c ? c : a;
+    const uint32_t      ne = (uint32_t) ggml_nelements(mul);
+    const std::vector<uint32_t> params = {
+        ne, bd.elem_offset, (uint32_t) mul->ne[0], (uint32_t) mul->ne[1], (uint32_t) mul->ne[2],
+        ba.elem_offset, (uint32_t) (a->nb[0] / 4), (uint32_t) (a->nb[1] / 4), (uint32_t) (a->nb[2] / 4), (uint32_t) (a->nb[3] / 4),
+        bb.elem_offset, (uint32_t) (b->nb[0] / 4), (uint32_t) (b->nb[1] / 4), (uint32_t) (b->nb[2] / 4), (uint32_t) (b->nb[3] / 4),
+        (uint32_t) b->ne[0], (uint32_t) b->ne[1], (uint32_t) b->ne[2], (uint32_t) b->ne[3],
+        bc.elem_offset, (uint32_t) (cc->nb[0] / 4), (uint32_t) (cc->nb[1] / 4), (uint32_t) (cc->nb[2] / 4), (uint32_t) (cc->nb[3] / 4),
+        (uint32_t) cc->ne[0], (uint32_t) cc->ne[1], (uint32_t) cc->ne[2], (uint32_t) cc->ne[3],
+    };
+    ggml_d3d11_dispatch(dev, pipeline, params, { ba.va, bb.va, bc.va, bd.va }, CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
+    return n;
+}
+
+// MUL_MAT / MUL_MAT_ID with a weight scale (ggml_mul_mat_ext, ggml_mul_mat_id_ext; NVFP4 models): the product on its own, then dst *= scale.
+// The scale of src1 only matters to kernels that quantize src1 with it; ours do not, and dividing and multiplying by it cancel out.
+static bool ggml_d3d11_has_scale(const ggml_tensor * node) {
+    return ggml_get_src_scale(node, 0) != nullptr || ggml_get_src_scale(node, 1) != nullptr;
+}
+
+static void ggml_d3d11_encode_scaled_product(d3d11_device_ctx & dev, ggml_tensor * node) {
+    const bool    mmid  = node->op == GGML_OP_MUL_MAT_ID;
+    ggml_tensor * scale = mmid ? node->src[3] : node->src[2];
+
+    if (!mmid && !ggml_d3d11_seg_spans(node->src[0]) && !ggml_d3d11_mul_mat_scalar_needed(node->src[0]) &&
+        (ggml_d3d11_use_tiled(dev, node->src[0], node->src[1], node) || ggml_d3d11_use_tiled_tail(dev, node->src[0], node->src[1], node))) {
+        ggml_d3d11_mul_mat_tiled(dev, node->src[0], node->src[1], node);
+    } else {
+        ggml_d3d11_encode_node(dev, node);
+    }
+    if (!scale) {
+        return;
+    }
+    std::vector<std::string> defines;
+    if (mmid) {
+        defines.push_back("MMID");
+    }
+    d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "mul_mat_scale", hlsl_mul_mat_scale, defines);
+
+    const ggml_tensor * ids = mmid ? node->src[2] : scale;
+    const d3d11_binding bd  = ggml_d3d11_bind_tensor(node);
+    const d3d11_binding bs  = ggml_d3d11_bind_tensor(scale);
+    const d3d11_binding bi  = ggml_d3d11_bind_tensor(ids);
+    const uint32_t      ne  = (uint32_t) ggml_nelements(node);
+
+    uint32_t s_ne[4], s_st[4];
+    for (int d = 0; d < 4; d++) {
+        s_ne[d] = (uint32_t) scale->ne[d];
+        s_st[d] = (uint32_t) (scale->nb[d] / sizeof(float));
+    }
+    if (mmid) {
+        const int64_t n_as   = node->src[0]->ne[2];
+        const bool    per_ch = scale->ne[0] == node->ne[0] && scale->ne[1] == n_as;
+        s_ne[0] = per_ch ? 1 : 0;
+        s_st[1] = per_ch ? s_st[1] : ggml_nelements(scale) == n_as ? s_st[0] : 0;
+    }
+    std::vector<uint32_t> params = {
+        bd.elem_offset, bs.elem_offset, bi.elem_offset,
+        ne, (uint32_t) node->ne[0], (uint32_t) node->ne[1], (uint32_t) node->ne[2],
+        (uint32_t) (node->nb[1] / sizeof(float)), (uint32_t) (node->nb[2] / sizeof(float)), (uint32_t) (node->nb[3] / sizeof(float)),
+        s_ne[0], s_ne[1], s_ne[2], s_ne[3], s_st[0], s_st[1], s_st[2], s_st[3],
+        (uint32_t) (ids->nb[0] / 4), (uint32_t) (ids->nb[1] / 4),
+    };
+    std::vector<D3D11_GPU_VIRTUAL_ADDRESS> uavs = { bd.va, bs.va };
+    if (mmid) {
+        uavs.push_back(bi.va);
+    }
+    ggml_d3d11_dispatch(dev, pipeline, params, uavs, CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
+}
+
 static int ggml_d3d11_encode_nodes_inner(d3d11_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     // a node that is not marked for compute belongs to a branch ggml_build_forward_select did not pick, or an
@@ -4402,6 +4842,16 @@ static int ggml_d3d11_encode_nodes_inner(d3d11_device_ctx & dev, const ggml_cgra
             if (n > 0) {
                 return n;
             }
+        }
+        if (node->op == GGML_OP_ADD || node->op == GGML_OP_UNARY) {
+            const int n = ggml_d3d11_encode_act_mul(dev, cgraph, i);
+            if (n > 0) {
+                return n;
+            }
+        }
+        if (ggml_d3d11_has_scale(node)) {
+            ggml_d3d11_encode_scaled_product(dev, node);
+            return 1;
         }
         if (node->op == GGML_OP_MUL_MAT) {
             return ggml_d3d11_encode_mul_mat_group(dev, cgraph, i);
@@ -4599,6 +5049,9 @@ static void ggml_d3d11_encode_node(d3d11_device_ctx & dev, ggml_tensor * node) {
         case GGML_OP_DSV4_HC_POST:
             ggml_d3d11_dsv4_hc_post(dev, node);
             return;
+        case GGML_OP_TOP_K_MASK:
+            ggml_d3d11_top_k_mask(dev, node);
+            return;
         case GGML_OP_DSV4_HC_COMB:
             ggml_d3d11_dsv4_hc_comb(dev, node);
             return;
@@ -4677,7 +5130,7 @@ static const char * ggml_backend_d3d11_name(ggml_backend_t backend) {
 static void ggml_d3d11_print_stats(d3d11_device_ctx & dev) {
     fprintf(stderr, "ggml_d3d11 stats [%s]: graphs %llu, nodes %llu, dispatches %llu, submits %llu (mid-graph flushes: "
                     "batch %llu, arena %llu) | graph_compute %.1f ms = encode %.1f (shader compile %.1f in %llu pipelines) + submit calls %.1f + fence wait %.1f | "
-                    "set_tensor %llu calls %.1f MB %.1f ms | get_tensor %llu calls %.1f MB %.1f ms\n",
+                    "set_tensor %llu calls %.1f MB %.1f ms | get_tensor %llu calls %.1f MB %.1f ms, %llu of them copied behind their graph, %llu products with read-only views\n",
             dev.name.c_str(), (unsigned long long) dev.n_graphs, (unsigned long long) dev.n_nodes,
             (unsigned long long) dev.n_dispatches, (unsigned long long) dev.n_submits,
             (unsigned long long) dev.n_flush_batch, (unsigned long long) dev.n_flush_arena,
@@ -4685,7 +5138,7 @@ static void ggml_d3d11_print_stats(d3d11_device_ctx & dev) {
             dev.t_compile_us / 1000.0, (unsigned long long) dev.n_compiles,
             dev.t_graph_submit_us / 1000.0, dev.t_graph_wait_us / 1000.0,
             (unsigned long long) dev.n_set_tensor, dev.bytes_set / 1e6, dev.t_set_us / 1000.0,
-            (unsigned long long) dev.n_get_tensor, dev.bytes_get / 1e6, dev.t_get_us / 1000.0);
+            (unsigned long long) dev.n_get_tensor, dev.bytes_get / 1e6, dev.t_get_us / 1000.0, (unsigned long long) dev.n_tail_hit, (unsigned long long) dev.n_srv);
 #ifdef GGML_D3D11_FORCE_STATS
     {
         // exp166: CPU use of the whole process (all threads) against its wall time
@@ -4757,6 +5210,54 @@ static uint64_t ggml_d3d11_graph_signature(const ggml_cgraph * cgraph) {
     return sig;
 }
 
+// exp1631: GGML_D3D11_MANY_READBACKS=0 = one copy and one wait per read
+static bool ggml_d3d11_many_reads() {
+    static const char * e  = getenv("GGML_D3D11_MANY_READBACKS");
+    static const bool   on = e ? atoi(e) != 0 : true;
+    return on;
+}
+
+// graphs of the same shape at the same place read back the same places; a wrong guess costs one copy, never a wrong value
+static uint64_t ggml_d3d11_graph_key(const ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes == 0) {
+        return 0;
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix((uint64_t) cgraph->n_nodes);
+    for (const ggml_tensor * t : { cgraph->nodes[0], cgraph->nodes[cgraph->n_nodes - 1] }) {
+        mix((uint64_t) (uintptr_t) t->buffer);
+        mix((uint64_t) (uintptr_t) t->data);
+        mix((uint64_t) t->op);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix((uint64_t) t->ne[i]);
+        }
+    }
+    return h ? h : 1;
+}
+
+// places copied behind the last graph that nobody read are dropped; then the list for the graph that starts now
+static void ggml_d3d11_tail_begin(d3d11_device_ctx & dev, const ggml_cgraph * cgraph) {
+    dev.tail_valid = false;
+    dev.tail_reads.clear();
+    auto it = dev.graph_reads.find(dev.graph_key);
+    if (it != dev.graph_reads.end()) {
+        auto & v = it->second;
+        v.erase(std::remove_if(v.begin(), v.end(), [](const d3d11_device_ctx::host_read & r) { return !r.used; }), v.end());
+    }
+    if (dev.graph_reads.size() > 1024) {
+        dev.graph_reads.clear();
+    }
+    dev.graph_key = ggml_d3d11_many_reads() ? ggml_d3d11_graph_key(cgraph) : 0;
+    it = dev.graph_reads.find(dev.graph_key);
+    if (it != dev.graph_reads.end()) {
+        dev.tail_reads = it->second;
+        for (auto & r : it->second) {
+            r.used = false;
+        }
+    }
+}
+
 static ggml_status ggml_backend_d3d11_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     auto *             ctx = (ggml_backend_d3d11_context *) backend->context;
     d3d11_device_ctx & dev = *ctx->dev;
@@ -4765,6 +5266,7 @@ static ggml_status ggml_backend_d3d11_graph_compute(ggml_backend_t backend, stru
     std::lock_guard<std::recursive_mutex> lock(dev.mutex);
     const double t0 = ggml_d3d11_time_us();
     const double submit0 = dev.t_submit_us, wait0 = dev.t_wait_us;
+    ggml_d3d11_tail_begin(dev, cgraph);
     ggml_d3d11_begin(dev, true);
     if (dev.compute_sigs.insert(ggml_d3d11_graph_signature(cgraph)).second || dev.n_graphs < 4) {
         // a graph of a new shape (exp401: signature, not node count): find the pipelines it needs first and compile the missing ones in parallel
@@ -4779,7 +5281,12 @@ static ggml_status ggml_backend_d3d11_graph_compute(ggml_backend_t backend, stru
     for (int i = 0; i < cgraph->n_nodes;) {
         i += ggml_d3d11_encode_nodes(dev, cgraph, i);
     }
+    for (const auto & r : dev.tail_reads) {
+        const D3D11_BOX box = { (UINT) r.off, 0, 0, (UINT) (r.off + r.size), 1, 1 };
+        dev.ctx->CopySubresourceRegion(dev.tail_buf.get(), 0, (UINT) r.dst, 0, 0, r.res, 0, &box);
+    }
     ggml_d3d11_submit_and_wait(dev);
+    dev.tail_valid = true;
     dev.n_graphs++;
     dev.n_nodes += cgraph->n_nodes;
     dev.t_graph_us += ggml_d3d11_time_us() - t0;
@@ -4840,6 +5347,12 @@ static void ggml_d3d11_prefetch_patch(d3d11_prefetch_state & st, ggml_tensor * t
 static void ggml_backend_d3d11_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph,
                                               struct ggml_backend_graph_optimize_params * params) {
     GGML_UNUSED(params);
+    // exp1568: products with the same input next to each other, so that they share a dispatch (exp1566)
+    static const char * hoist_env = getenv("GGML_D3D11_MV_GROUP");
+    const bool hoist = hoist_env ? atoi(hoist_env) != 0 : ((ggml_backend_d3d11_context *) backend->context)->dev->vendor_id == 0x1ed5;
+    if (hoist && cgraph != nullptr && !((ggml_backend_d3d11_context *) backend->context)->dev->no_fuse) {
+        ggml_d3d11_hoist_mul_mats(cgraph);
+    }
     if (cgraph == nullptr || cgraph->n_nodes == 0 || getenv("GGML_D3D11_NO_PREFETCH") != nullptr) {
         return;
     }
@@ -4947,6 +5460,13 @@ static ggml_guid_t ggml_backend_d3d11_guid(void) {
 
 static void ggml_backend_d3d11_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_d3d11_buffer_context *) buffer->context;
+    if (ctx->dev) {
+        std::lock_guard<std::recursive_mutex> lock(ctx->dev->mutex);
+        ctx->dev->graph_reads.clear();   // exp1631: they name the buffer that goes away
+        ctx->dev->tail_reads.clear();
+        ctx->dev->graph_key  = 0;
+        ctx->dev->tail_valid = false;
+    }
     delete ctx;
 }
 
@@ -4994,6 +5514,7 @@ static void ggml_backend_d3d11_buffer_set_tensor(ggml_backend_buffer_t buffer, g
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(dev.mutex);
+    dev.tail_valid = false;   // exp1631
     const double t0         = ggml_d3d11_time_us();
     const size_t dst_offset = ggml_d3d11_tensor_offset(tensor) + offset;
     size_t       done       = 0;
@@ -5036,6 +5557,42 @@ static void ggml_backend_d3d11_buffer_get_tensor(ggml_backend_buffer_t buffer, c
 
     const double t0         = ggml_d3d11_time_us();
     const size_t src_offset = ggml_d3d11_tensor_offset(tensor) + offset;
+    if (dev.graph_key != 0 && ctx->parts.empty()) {   // exp1631
+        ID3D11Buffer * res   = ctx->res->buf.get();
+        auto &         reads = dev.graph_reads[dev.graph_key];
+        size_t         end   = 0;
+        bool           known = false;
+        for (size_t i = 0; i < reads.size() && !known; i++) {
+            auto & r = reads[i];
+            end      = std::max(end, r.dst + r.size);
+            if (r.res != res || src_offset < r.off || src_offset + size > r.off + r.size) {
+                continue;
+            }
+            r.used = known = true;
+            if (dev.tail_valid && i < dev.tail_reads.size()) {
+                D3D11_MAPPED_SUBRESOURCE m = {};
+                ggml_d3d11_check(dev.ctx->Map(dev.tail_buf.get(), 0, D3D11_MAP_READ, 0, &m), "Map (readback, tail)");
+                memcpy(data, (const char *) m.pData + r.dst + (src_offset - r.off), size);
+                dev.ctx->Unmap(dev.tail_buf.get(), 0);
+                dev.n_get_tensor++;
+                dev.n_tail_hit++;
+                dev.bytes_get += size;
+                dev.t_get_us += ggml_d3d11_time_us() - t0;
+                return;
+            }
+        }
+        end = (end + 255) & ~(size_t) 255;
+        if (!known && reads.size() < 64 && end + size <= D3D11_TAIL_SIZE) {
+            if (!dev.tail_buf) {
+                D3D11_BUFFER_DESC desc = {};
+                desc.ByteWidth         = (UINT) D3D11_TAIL_SIZE;
+                desc.Usage             = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags    = D3D11_CPU_ACCESS_READ;
+                ggml_d3d11_check(dev.device->CreateBuffer(&desc, nullptr, dev.tail_buf.put()), "CreateBuffer (readback, tail)");
+            }
+            reads.push_back({ res, src_offset, size, end, true });
+        }
+    }
     size_t       done       = 0;
     while (done < size) {
         d3d11_res * part = nullptr;
@@ -5338,6 +5895,16 @@ static bool ggml_d3d11_f16_word_ok(const ggml_tensor * op) {
     }
 }
 
+// weight scale of a product: full precision, f32 result. GGML_D3D11_NO_MM_SCALE=1 leaves such products to the CPU
+static bool ggml_d3d11_scale_ok(const ggml_tensor * op) {
+    static const bool no_scale = getenv("GGML_D3D11_NO_MM_SCALE") != nullptr;
+    const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (!scale && !ggml_get_src_scale(op, 1)) {
+        return true;
+    }
+    return !no_scale && op->type == GGML_TYPE_F32 && ggml_nelements(op) <= UINT32_MAX && (!scale || scale->type == GGML_TYPE_F32);
+}
+
 static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -5400,9 +5967,8 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
         case GGML_OP_MUL_MAT:
             {
-                // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
-                // have one) are not implemented
-                if (op->src[2] != nullptr || op->src[3] != nullptr) {
+                // weight / activation scales (ggml_mul_mat_ext: src[2] / src[3]; NVFP4 and F8_E4M3 always have one): exp1634
+                if (!ggml_d3d11_scale_ok(op)) {
                     return false;
                 }
                 // mat-vec kernel, any column count in chunks of 4; contiguous rows required
@@ -5551,8 +6117,7 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    ggml_nelements(op) <= UINT32_MAX;
         case GGML_OP_MUL_MAT_ID:
             {
-                // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
-                if (op->src[3] != nullptr || op->src[4] != nullptr) {
+                if (!ggml_d3d11_scale_ok(op)) {
                     return false;
                 }
                 const ggml_tensor * ids = op->src[2];
@@ -5575,9 +6140,17 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_GATED_DELTA_NET:
             {
-                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
-                if (ggml_get_op_params_i32(op, 1) != 0) {
-                    return false;
+                // replay of pending words (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): exp1623
+                static const bool no_replay = getenv("GGML_D3D11_NO_GDN_REPLAY") != nullptr;
+                if (op->src[6]) {
+                    for (int i = 6; i < 9; i++) {
+                        if (no_replay || ctx->max_uavs < 11 || op->src[i]->type != GGML_TYPE_F32 || op->src[i]->nb[0] != sizeof(float)) {
+                            return false;
+                        }
+                    }
+                    if (op->src[9]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
                 }
                 // f32 everywhere, rows of S_v (a multiple of 4, <= 512) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
@@ -5662,6 +6235,19 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
             return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
                    op->ne[0] == src0->ne[0] && op->ne[1] == src0->ne[2] &&
                    ggml_nelements(op) <= UINT32_MAX;
+        case GGML_OP_TOP_K_MASK: {
+            // exp1385: dst is a fresh f16/f32 tensor like the mask; the f16 cells are written through 32-bit atomics (any n_kv)
+            const ggml_tensor * tk = op->src[1];
+            const ggml_tensor * sc = op->src[2];
+            const ggml_tensor * bl = op->src[3];
+            const ggml_tensor * ex = op->src[4];
+            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && src0->type == op->type &&
+                   src0->nb[0] == ggml_type_size(src0->type) && op->nb[0] == ggml_type_size(op->type) &&
+                   tk->type == GGML_TYPE_I32 && (!sc || sc->type == GGML_TYPE_F32) && (!bl || bl->type == GGML_TYPE_I32) &&
+                   (!ex || ex->type == GGML_TYPE_I32) && ggml_nelements(op) <= UINT32_MAX && ggml_nbytes(op) <= UINT32_MAX &&
+                   ggml_nbytes(src0) <= UINT32_MAX && ggml_nbytes(tk) <= UINT32_MAX && (!sc || ggml_nbytes(sc) <= UINT32_MAX) &&
+                   (!bl || ggml_nbytes(bl) <= UINT32_MAX) && (!ex || ggml_nbytes(ex) <= UINT32_MAX);
+        }
         case GGML_OP_DSV4_HC_POST:
             {
                 const ggml_tensor * p = op->src[2];
@@ -6024,6 +6610,23 @@ static bool ggml_d3d11_init_device(d3d11_device_ctx & dev, ggml_backend_dev_t gg
     if (dev.vendor_id == 0x1d17) {
         dev.mm_tpr_max = 1;   // exp1105 r12: ZX C-960 mat-vec 1.9-5.7x faster with one thread per row (no groupshared reduction)
     }
+    // exp1641, exp1647 (ZX C-960): read-only views and dot products in registers
+    if (dev.vendor_id == 0x1d17) {
+        dev.srv_mode = 2;
+        dev.reg_dot  = 1;
+    }
+    if (const char * env = getenv("GGML_D3D11_SRV")) {
+        dev.srv_mode = atoi(env);
+    }
+    if (const char * env = getenv("GGML_D3D11_REG_DOT")) {
+        dev.reg_dot = atoi(env);
+    }
+    if (dev.vendor_id == 0x8086) {
+        dev.mm_tpr_max = 4;   // exp1672: Iris Xe tg64 +59..+74 % over 256 (qwen2.5-0.5b Q4_0 23.2 -> 40.2 t/s); same value as DX12
+    }
+    if (dev.vendor_id == 0x1ed5) {
+        dev.mm_tpr_max = 8;   // exp1678: MTT S80 LFM2.5-1.2B Q8_0 tg64 60.7 -> 69.0 t/s against 256, others equal; same value as DX12
+    }
     if (const char * env = getenv("GGML_D3D11_MM_TPR")) {
         dev.mm_tpr_max = (uint32_t) std::max(1, atoi(env));
     }
@@ -6057,9 +6660,6 @@ static bool ggml_d3d11_init_device(d3d11_device_ctx & dev, ggml_backend_dev_t gg
         for (char & c : dev.disable_ops) {
             if (c == '.') { c = ','; }
         }
-    } else if (dev.vendor_id == 0x1d17) {
-        // exp1148: Zhaoxin ZX C-960 soft_max hangs or returns wrong values (exp1144/exp1145); run it on the CPU
-        dev.disable_ops = ",SOFT_MAX,";
     }
 
     if (getenv("GGML_D3D11_DEBUG") != nullptr) {

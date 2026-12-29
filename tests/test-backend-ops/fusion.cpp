@@ -4859,6 +4859,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 1003, 256,
         false, 1, 1, false, true, false, false, {1, 1}));
 
+    // gate + up + GLU of one token with rows that are no multiple of a workgroup and several blocks per row
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
+            for (int64_t rows : { 33, 1003, 4864 }) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, glu_op, 1, rows, 1024, false, 1, 1, false, false, true, false, {1, 1}));
+            }
+        }
+    }
+
     for (ggml_type type : base_types) {
         for (bool with_gate : {false, true}) {
             for (bool use_id : {false, true}) {
