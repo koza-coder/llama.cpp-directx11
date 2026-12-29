@@ -3110,6 +3110,60 @@ static void ggml_d3d11_dsv4_hc_post(d3d11_device_ctx & dev, ggml_tensor * dst, g
                         CEIL_DIV(ne, (uint32_t) D3D11_WG_SIZE));
 }
 
+// exp1385: TOP_K_MASK, one workgroup per dst row (see hlsl/top_k_mask.hlsl)
+static void ggml_d3d11_top_k_mask(d3d11_device_ctx & dev, ggml_tensor * dst) {
+    ggml_tensor * mask   = dst->src[0];
+    ggml_tensor * top_k  = dst->src[1];
+    ggml_tensor * score  = dst->src[2];
+    ggml_tensor * blocks = dst->src[3];
+    ggml_tensor * extra  = dst->src[4];
+
+    const bool     f16  = dst->type == GGML_TYPE_F16;
+    const uint32_t n_kv = (uint32_t) mask->ne[0];
+    const uint32_t ts   = (uint32_t) ggml_type_size(dst->type);
+    const d3d11_binding bd = ggml_d3d11_bind_tensor(dst);
+
+    std::vector<std::string> defines;
+    if (f16) {
+        defines.push_back("F16");
+        // whole-word fill when every dst row starts on a 4-byte boundary and holds whole words
+        if (n_kv % 2 == 0 && bd.elem_offset % 2 == 0 && (dst->nb[1] % 4) == 0 && (dst->nb[2] % 4) == 0 && (dst->nb[3] % 4) == 0) {
+            defines.push_back("ALIGNED");
+        }
+    }
+    if (score) {
+        defines.push_back("HAS_SCORE");
+    }
+    if (blocks) {
+        defines.push_back("HAS_BLOCKS");
+    }
+    if (extra) {
+        defines.push_back("HAS_EXTRA");
+    }
+    d3d11_pipeline & pipeline = ggml_d3d11_get_pipeline(dev, "top_k_mask", hlsl_top_k_mask, defines);
+
+    const d3d11_binding bm  = ggml_d3d11_bind_tensor(mask);
+    const d3d11_binding bk  = ggml_d3d11_bind_tensor(top_k);
+    const d3d11_binding bs  = score  ? ggml_d3d11_bind_tensor(score)  : bm;
+    const d3d11_binding bb  = blocks ? ggml_d3d11_bind_tensor(blocks) : bm;
+    const d3d11_binding be  = extra  ? ggml_d3d11_bind_tensor(extra)  : bm;
+    auto el = [](const ggml_tensor * t, int d) { return (uint32_t) (t->nb[d] / ggml_type_size(t->type)); };
+    const uint32_t n_pick = (uint32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : mask->ne[0]);
+    const std::vector<uint32_t> params = {
+        bm.elem_offset, bk.elem_offset, bs.elem_offset, bb.elem_offset, be.elem_offset, bd.elem_offset,
+        n_kv, (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],
+        (uint32_t) mask->ne[1], (uint32_t) mask->ne[2], (uint32_t) mask->ne[3],
+        (uint32_t) top_k->ne[0], n_pick, (uint32_t) (blocks ? blocks->ne[0] : 1), (uint32_t) (extra ? extra->ne[0] : 0),
+        el(mask, 1), el(mask, 2), el(mask, 3),
+        (uint32_t) (dst->nb[1] / ts), (uint32_t) (dst->nb[2] / ts), (uint32_t) (dst->nb[3] / ts),
+        el(top_k, 0), el(top_k, 1), el(top_k, 2), el(top_k, 3),
+        score ? el(score, 0) : 0u, score ? el(score, 1) : 0u, score ? el(score, 2) : 0u, score ? el(score, 3) : 0u,
+        blocks ? el(blocks, 0) : 0u, blocks ? el(blocks, 1) : 0u,
+        extra ? el(extra, 0) : 0u, extra ? el(extra, 1) : 0u, extra ? el(extra, 2) : 0u, extra ? el(extra, 3) : 0u,
+    };
+    ggml_d3d11_dispatch(dev, pipeline, params, { bm.va, bk.va, bs.va, bb.va, be.va, bd.va }, (uint32_t) ggml_nrows(dst));
+}
+
 static void ggml_d3d11_dsv4_hc_comb(d3d11_device_ctx & dev, ggml_tensor * dst) {
     ggml_tensor * m = dst->src[0];
     ggml_tensor * s = dst->src[1];
@@ -4599,6 +4653,9 @@ static void ggml_d3d11_encode_node(d3d11_device_ctx & dev, ggml_tensor * node) {
         case GGML_OP_DSV4_HC_POST:
             ggml_d3d11_dsv4_hc_post(dev, node);
             return;
+        case GGML_OP_TOP_K_MASK:
+            ggml_d3d11_top_k_mask(dev, node);
+            return;
         case GGML_OP_DSV4_HC_COMB:
             ggml_d3d11_dsv4_hc_comb(dev, node);
             return;
@@ -5662,6 +5719,19 @@ static bool ggml_d3d11_supports_op(d3d11_device_ctx * ctx, const ggml_tensor * o
             return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
                    op->ne[0] == src0->ne[0] && op->ne[1] == src0->ne[2] &&
                    ggml_nelements(op) <= UINT32_MAX;
+        case GGML_OP_TOP_K_MASK: {
+            // exp1385: dst is a fresh f16/f32 tensor like the mask; the f16 cells are written through 32-bit atomics (any n_kv)
+            const ggml_tensor * tk = op->src[1];
+            const ggml_tensor * sc = op->src[2];
+            const ggml_tensor * bl = op->src[3];
+            const ggml_tensor * ex = op->src[4];
+            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && src0->type == op->type &&
+                   src0->nb[0] == ggml_type_size(src0->type) && op->nb[0] == ggml_type_size(op->type) &&
+                   tk->type == GGML_TYPE_I32 && (!sc || sc->type == GGML_TYPE_F32) && (!bl || bl->type == GGML_TYPE_I32) &&
+                   (!ex || ex->type == GGML_TYPE_I32) && ggml_nelements(op) <= UINT32_MAX && ggml_nbytes(op) <= UINT32_MAX &&
+                   ggml_nbytes(src0) <= UINT32_MAX && ggml_nbytes(tk) <= UINT32_MAX && (!sc || ggml_nbytes(sc) <= UINT32_MAX) &&
+                   (!bl || ggml_nbytes(bl) <= UINT32_MAX) && (!ex || ggml_nbytes(ex) <= UINT32_MAX);
+        }
         case GGML_OP_DSV4_HC_POST:
             {
                 const ggml_tensor * p = op->src[2];
