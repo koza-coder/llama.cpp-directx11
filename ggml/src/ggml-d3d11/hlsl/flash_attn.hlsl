@@ -10,6 +10,11 @@
 // defines: DK, DV (head sizes, multiples of 4), K_F16, K_F32 or K_Q8_0, V_F16, V_F32 or V_Q8_0, K_ALIGNED, V_ALIGNED,
 //          HAS_MASK (f16 mask), HAS_SINKS, SOFTCAP, COMBINE, DECODE (see the second main)
 
+// exp1652: keys and values bound through a read-only view (ALIAS_n=sn)
+#if defined(SRV_VIEWS)
+ByteAddressBuffer g_uavs1 : register(t1);
+ByteAddressBuffer g_uavs2 : register(t2);
+#endif
 #define q_buf  UAV_SLOT(0)
 #define k_buf  UAV_SLOT(1)
 #define v_buf  UAV_SLOT(2)

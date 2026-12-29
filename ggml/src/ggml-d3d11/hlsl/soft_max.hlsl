@@ -42,7 +42,14 @@ cbuffer Params : register(b0) {
     uint nwg_x;
 };
 
+// every thread keeps the first value of its row part; CACHE_ARRAY = old form, an array indexed at run time (hangs on the ZX C-960)
+#ifdef CACHE_ARRAY
 #define CACHE_SIZE 16
+#define CACHE(i) cache[i]
+#else
+#define CACHE_SIZE WG_SIZE
+#define CACHE(i) first
+#endif
 groupshared float scratch[WG_SIZE];
 
 float mask_val(uint i) {
@@ -78,7 +85,11 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         slope = head < n_head_log2 ? pow(abs(m0), head + 1.0f) : pow(abs(m1), 2.0f * (head - n_head_log2) + 1.0f);
     }
 
+#ifdef CACHE_ARRAY
     float cache[CACHE_SIZE];
+#else
+    float first = 0.0f;
+#endif
 
 #ifdef HAS_SINK
     float max_val = LOAD_F32(sinks, offset_sinks + i2);
@@ -89,7 +100,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
         const float val = LOAD_F32(src, src0_row + col) * scale + slope * mask_val(src1_row + col);
         max_val = max(max_val, val);
         if (col < CACHE_SIZE) {
-            cache[col] = val;
+            CACHE(col) = val;
         }
     }
     scratch[tid] = max_val;
@@ -105,11 +116,11 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 
     float sum = 0;
     for (uint c2 = tid; c2 < ne0; c2 += WG_SIZE) {
-        const float val = c2 < CACHE_SIZE ? cache[c2] : LOAD_F32(src, src0_row + c2) * scale + slope * mask_val(src1_row + c2);
+        const float val = c2 < CACHE_SIZE ? CACHE(c2) : LOAD_F32(src, src0_row + c2) * scale + slope * mask_val(src1_row + c2);
         const float ex  = exp(val - row_max);
         sum += ex;
         if (c2 < CACHE_SIZE) {
-            cache[c2] = ex;
+            CACHE(c2) = ex;
         } else {
             STORE_F32(dst, dst_row + c2, ex);
         }
@@ -128,7 +139,7 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 #endif
     const float inv = 1.0f / row_sum;
     for (uint c3 = tid; c3 < ne0; c3 += WG_SIZE) {
-        const float v = c3 < CACHE_SIZE ? cache[c3] : LOAD_F32(dst, dst_row + c3);
+        const float v = c3 < CACHE_SIZE ? CACHE(c3) : LOAD_F32(dst, dst_row + c3);
         STORE_F32(dst, dst_row + c3, v * inv);
     }
 }

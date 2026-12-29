@@ -23,6 +23,15 @@
 #define st dst
 #endif
 
+// REPLAY (exp1623): the first n_rep[seq] of n_pend pending words (pk, pv, pgb: gates, then betas) run before the new ones, without an
+// output; with keep the state output is the state after them. Not together with STATE_OUT
+#if defined(REPLAY)
+#define pk_buf   UAV_SLOT(7)
+#define pv_buf   UAV_SLOT(8)
+#define pgb_buf  UAV_SLOT(9)
+#define nrep_buf UAV_SLOT(10)
+#endif
+
 cbuffer Params : register(b0) {
     uint offset_q;
     uint offset_k;
@@ -62,6 +71,23 @@ cbuffer Params : register(b0) {
     float scale;
     uint offset_st;
     uint st_slot_stride;
+#if defined(REPLAY)
+    uint offset_pk;
+    uint offset_pv;
+    uint offset_pgb;
+    uint offset_nrep;
+    uint stride_pk1;
+    uint stride_pk2;
+    uint stride_pk3;
+    uint stride_pv1;
+    uint stride_pv2;
+    uint stride_pv3;
+    uint stride_pg1;
+    uint stride_pg2;
+    uint stride_pg3;
+    uint n_pend;
+    uint keep;
+#endif
 
     uint nwg_x;
 };
@@ -105,6 +131,52 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID) {
                              : asfloat(st.Load4((offset_st + state_row + c) * 4));
         }
     }
+
+#if defined(REPLAY)
+    if (t0 == 0) {
+        // every group runs n_pend steps: FXC wants the same number of barriers for all threads, whatever the buffer holds
+        const uint n_row = min(nrep_buf.Load((offset_nrep + iv3) * 4), n_pend);
+        [loop] for (uint tp = 0; tp < n_pend; tp++) {
+            const uint  pk_base = offset_pk + iv3 * stride_pk3 + tp * stride_pk2 + ik1 * stride_pk1;
+            const uint  pg_base = offset_pgb + iv3 * stride_pg3 + iv1 * stride_pg1;
+            const float pv      = LOAD_F32(pv_buf, offset_pv + iv3 * stride_pv3 + tp * stride_pv2 + iv1 * stride_pv1 + j);
+            const float pbeta   = LOAD_F32(pgb_buf, pg_base + (n_pend + tp) * stride_pg2);
+            const bool  run     = tp < n_row;
+            float4 next[NV], pkk[NV];
+            float  psum = 0.0f;
+            for (uint p0 = 0; p0 < NV; p0++) {
+                const uint c = 4 * (lane + LANES * p0);
+#if defined(KDA)
+                next[p0] = row[p0] * exp(asfloat(pgb_buf.Load4((pg_base + tp * stride_pg2 + c) * 4)));
+#else
+                next[p0] = row[p0] * exp(LOAD_F32(pgb_buf, pg_base + tp * stride_pg2));
+#endif
+                pkk[p0] = asfloat(pk_buf.Load4((pk_base + c) * 4));
+                psum += dot(next[p0], pkk[p0]);
+            }
+            // red_q and red_k in turn, red_q for the last step: the loop over the new words starts with red_k
+            const bool use_q = ((n_pend - tp) & 1u) != 0u;
+            if (use_q) {
+                red_q[lid.x] = psum;
+            } else {
+                red_k[lid.x] = psum;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            float ptot = 0.0f;
+            for (uint pl = 0; pl < LANES; pl++) {
+                ptot += use_q ? red_q[c0 + pl] : red_k[c0 + pl];
+            }
+            for (uint p1 = 0; p1 < NV; p1++) {
+                row[p1] = run ? next[p1] + (pv - ptot) * pbeta * pkk[p1] : row[p1];
+            }
+        }
+        if (live && keep != 0) {
+            for (uint p2 = 0; p2 < NV; p2++) {
+                st.Store4((offset_st + state_row + 4 * (lane + LANES * p2)) * 4, asuint(row[p2]));
+            }
+        }
+    }
+#endif
 
     for (uint t = t0; t < t1; t++) {
         const uint q_base = offset_q + iq3 * stride_q3 + t * stride_q2 + iq1 * stride_q1;
@@ -160,7 +232,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID) {
         }
     }
 
+#if defined(REPLAY)
+    if (live && keep == 0) {
+#else
     if (live && n_snap == 1) {
+#endif
         for (uint a7 = 0; a7 < NV; a7++) {
             st.Store4((offset_st + state_row + 4 * (lane + LANES * a7)) * 4, asuint(row[a7]));
         }
