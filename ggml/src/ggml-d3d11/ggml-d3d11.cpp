@@ -900,7 +900,8 @@ static d3d11_compile_gate g_compile_gate;
 static std::vector<uint8_t> ggml_d3d11_get_dxbc(const std::string &              key,
                                                 const char *                     source,
                                                 const std::vector<std::string> & defines,
-                                                std::wstring &                   cache_file) {
+                                                std::wstring &                   cache_file,
+                                                bool                             prewarm = false) {
     const std::vector<std::string> args = ggml_d3d11_compile_args(defines);
     const UINT flags = ggml_d3d11_compile_flags(key);
     cache_file       = ggml_d3d11_shader_cache_file(source, args, flags);
@@ -926,6 +927,11 @@ static std::vector<uint8_t> ggml_d3d11_get_dxbc(const std::string &             
         g_compile_gate.release(1 << 20);
     }
     if (FAILED(hr)) {
+        if (prewarm) {
+            GGML_LOG_WARN("ggml_d3d11: skipping listed shader %s after compilation failed:\n%s\n", key.c_str(),
+                          errors ? (const char *) errors->GetBufferPointer() : "(no output)");
+            return {};
+        }
         GGML_LOG_ERROR("ggml_d3d11: shader compilation failed for %s:\n%s\n", key.c_str(),
                        errors ? (const char *) errors->GetBufferPointer() : "(no output)");
         fflush(stderr);
@@ -1048,7 +1054,7 @@ static void ggml_d3d11_prewarm() {
             for (size_t i; (i = (*next)++) < shared->size();) {
                 const item & it = (*shared)[i];
                 std::wstring cf;
-                ggml_d3d11_get_dxbc(it.key, it.source, it.defines, cf);
+                ggml_d3d11_get_dxbc(it.key, it.source, it.defines, cf, /*prewarm=*/true);
             }
         });
         if (wait_all) {
